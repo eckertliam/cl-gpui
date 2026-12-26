@@ -6,46 +6,108 @@
    #:*library-loaded-p*
    #:load-gpui-library
    #:find-gpui-library-path
-   ;; Event kinds & modifier masks
+   ;; Event kinds, modifier masks & action flags
    #:+event-click+
    #:+event-mouse-down+
    #:+event-mouse-up+
    #:+event-hover+
    #:+event-key-down+
    #:+event-scroll+
+   #:+event-key-up+
+   #:+event-mouse-move+
+   #:+event-modifiers-changed+
+   #:+event-focus-in+
+   #:+event-focus-out+
+   #:+event-bounds-changed+
+   #:+event-text-input+
+   #:+event-text-mark+
+   #:+event-appearance-changed+
    #:+mod-shift+
    #:+mod-control+
    #:+mod-alt+
    #:+mod-platform+
+   #:+mod-function+
+   #:+action-stop-propagation+
+   #:+action-prevent-default+
    ;; Foreign structs
    #:gpui-event-t
    #:gpui-window-options-t
    ;; Diagnostics & runtime
    #:%gpui-version
    #:%gpui-last-error
+   #:%gpui-string-free
    #:%gpui-set-callbacks
+   #:%gpui-set-extra-callbacks
    #:%gpui-app-run
    #:%gpui-app-quit
+   ;; Windows & URLs
    #:%gpui-open-window
    #:%gpui-window-close
    #:%gpui-window-set-title
+   #:%gpui-window-toggle-fullscreen
+   #:%gpui-window-minimize
+   #:%gpui-window-zoom
+   #:%gpui-window-bounds
+   #:%gpui-window-appearance
+   #:%gpui-window-scale-factor
+   #:%gpui-open-url
+   ;; Views, focus, IME, dispatch, lists & timers
    #:%gpui-window-focus-view
+   #:%gpui-view-is-focused
+   #:%gpui-view-set-text-input
+   #:%gpui-view-set-ime-bounds
+   #:%gpui-view-set-focus-callbacks
    #:%gpui-view-notify
    #:%gpui-refresh-all
    #:%gpui-dispatch
+   #:%gpui-list-scroll-to
+   #:%gpui-timer-start
+   #:%gpui-timer-cancel
+   ;; Text measurement & hit-testing
+   #:%gpui-measure-text
+   #:%gpui-text-x-for-index
+   #:%gpui-text-index-for-x
+   ;; Clipboard
+   #:%gpui-clipboard-read
+   #:%gpui-clipboard-write
+   #:%gpui-primary-read
+   #:%gpui-primary-write
+   ;; Headless test dispatchers
    #:%gpui-window-dispatch-click
+   #:%gpui-window-dispatch-mouse-move
+   #:%gpui-window-dispatch-scroll
    #:%gpui-window-dispatch-key
-   ;; Node builders
+   #:%gpui-window-dispatch-key-up
+   #:%gpui-window-dispatch-text-input
+   ;; Element constructors
    #:%gpui-node-div
    #:%gpui-node-text
+   #:%gpui-node-styled-text
+   #:%gpui-styled-text-add-run
+   #:%gpui-node-canvas
+   #:%gpui-canvas-fill-rect
+   #:%gpui-canvas-stroke-line
+   #:%gpui-canvas-draw-text
+   #:%gpui-canvas-draw-text-add-run
+   #:%gpui-node-child-view
+   #:%gpui-node-uniform-list
+   #:%gpui-node-anchored
+   #:%gpui-node-img
+   #:%gpui-node-svg
    #:%gpui-node-free
    #:%gpui-node-child
+   ;; Style & event setters
    #:%gpui-node-flex
    #:%gpui-node-flex-direction
    #:%gpui-node-flex-wrap
    #:%gpui-node-flex-grow
    #:%gpui-node-flex-shrink
    #:%gpui-node-flex-1
+   #:%gpui-node-grid
+   #:%gpui-node-grid-cols
+   #:%gpui-node-grid-rows
+   #:%gpui-node-col-span
+   #:%gpui-node-row-span
    #:%gpui-node-justify-content
    #:%gpui-node-align-items
    #:%gpui-node-align-self
@@ -62,6 +124,8 @@
    #:%gpui-node-margin
    #:%gpui-node-position
    #:%gpui-node-inset
+   #:%gpui-node-z-index
+   #:%gpui-node-tab-index
    #:%gpui-node-bg
    #:%gpui-node-text-color
    #:%gpui-node-border-width
@@ -77,6 +141,8 @@
    #:%gpui-node-font-family
    #:%gpui-node-text-align
    #:%gpui-node-line-height
+   #:%gpui-node-truncate
+   #:%gpui-node-whitespace-nowrap
    #:%gpui-node-hover-bg
    #:%gpui-node-hover-text-color
    #:%gpui-node-hover-border-color
@@ -85,14 +151,19 @@
    #:%gpui-node-on-click
    #:%gpui-node-on-mouse-down
    #:%gpui-node-on-mouse-up
+   #:%gpui-node-on-mouse-move
    #:%gpui-node-on-hover
    #:%gpui-node-on-key-down
-   #:%gpui-node-on-scroll))
+   #:%gpui-node-capture-key-down
+   #:%gpui-node-on-key-up
+   #:%gpui-node-on-modifiers-changed
+   #:%gpui-node-on-scroll
+   #:%gpui-node-on-bounds))
 
 (defpackage #:cl-gpui
   (:nicknames #:gpui)
   (:use #:cl)
-  (:shadow #:shadow)
+  (:shadow #:shadow #:every)
   (:export
    ;; Conditions
    #:gpui-error
@@ -109,8 +180,19 @@
    #:running-p
    #:run
    #:run-headless
+   #:start-in-background
    #:quit
    #:dispatch
+   #:after
+   #:every
+   #:cancel-timer
+   #:open-url
+
+   ;; Clipboard & primary selection
+   #:clipboard-read
+   #:clipboard-write
+   #:primary-selection-read
+   #:primary-selection-write
 
    ;; Colors
    #:color
@@ -137,7 +219,25 @@
    #:auto
    #:coerce-length
 
-   ;; Events
+   ;; Rich text & text measurement
+   #:text-run-spec
+   #:text-run
+   #:styled-text-node
+   #:styled-text
+   #:measure-text
+   #:text-x-for-index
+   #:text-index-for-x
+
+   ;; 2D GPU Canvas
+   #:canvas-command
+   #:fill-rect
+   #:stroke-line
+   #:draw-text
+   #:canvas-node
+   #:make-canvas
+   #:canvas
+
+   ;; Events & propagation
    #:event
    #:event-p
    #:event-kind
@@ -149,19 +249,44 @@
    #:event-click-count
    #:event-modifiers
    #:event-hovered-p
+   #:event-is-held-p
+   #:event-prefer-character-input-p
+   #:event-scroll-is-lines-p
+   #:event-scroll-phase
+   #:event-bounds-x
+   #:event-bounds-y
+   #:event-bounds-width
+   #:event-bounds-height
+   #:event-range-start
+   #:event-range-end
+   #:event-appearance
    #:event-key
    #:event-key-char
+   #:event-text
    #:shift-p
    #:control-p
    #:alt-p
    #:platform-p
+   #:function-p
+   #:stop-propagation
+   #:prevent-default
 
    ;; Nodes & Declarative S-expression DSL
    #:element-node
    #:div-node
    #:text-node
+   #:child-view-node
+   #:uniform-list-node
+   #:anchored-node
+   #:img-node
+   #:svg-node
    #:make-div
    #:make-text
+   #:make-uniform-list
+   #:make-anchored
+   #:make-img
+   #:make-svg
+   #:mount
    #:div
    #:text
    #:vstack
@@ -169,8 +294,13 @@
    #:button
    #:spacer
    #:box
+   #:uniform-list
+   #:scroll-to-item
+   #:anchored
+   #:img
+   #:svg
 
-   ;; CLOS Views & Reactive State
+   ;; CLOS Views, Focus, IME & Reactive State
    #:view
    #:view-id
    #:view-window-id
@@ -179,6 +309,12 @@
    #:render
    #:on-mount
    #:on-unmount
+   #:on-focus
+   #:on-blur
+   #:on-text-input
+   #:on-text-mark
+   #:enable-text-input
+   #:set-ime-cursor-bounds
    #:notify
    #:refresh-all
    #:find-view
@@ -192,8 +328,19 @@
    #:open-window
    #:close-window
    #:set-window-title
+   #:window-bounds
+   #:window-appearance
+   #:window-scale-factor
+   #:toggle-fullscreen
+   #:minimize-window
+   #:zoom-window
    #:focus-view
+   #:view-focused-p
    #:find-window
    #:all-windows
    #:dispatch-click
-   #:dispatch-key))
+   #:dispatch-mouse-move
+   #:dispatch-scroll
+   #:dispatch-key
+   #:dispatch-key-up
+   #:dispatch-text-input))

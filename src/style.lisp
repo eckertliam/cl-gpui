@@ -134,10 +134,18 @@ Accepts LENGTH-SPEC, a real number (pixels), :auto, :full, or :half."
     ((:ibeam :text) 2)
     (:grab 3)
     (:grabbing 4)
-    (:not-allowed 5)))
+    (:not-allowed 5)
+    (:crosshair 6)
+    (:ew-resize 7)
+    (:ns-resize 8)
+    (:col-resize 9)
+    (:row-resize 10)
+    (:nesw-resize 11)
+    (:nwse-resize 12)))
 
 (defun %encode-font-weight (spec)
   (etypecase spec
+    (null 400)
     (integer (max 100 (min 900 spec)))
     (keyword
      (ecase spec
@@ -150,6 +158,12 @@ Accepts LENGTH-SPEC, a real number (pixels), :auto, :full, or :half."
        (:bold 700)
        (:extra-bold 800)
        (:black 900)))))
+
+(defun %encode-font-style (kw)
+  (ecase (or kw :normal)
+    (:normal 0)
+    (:italic 1)
+    (:oblique 2)))
 
 (defun %encode-text-align (kw)
   (ecase kw
@@ -170,6 +184,30 @@ Accepts LENGTH-SPEC, a real number (pixels), :auto, :full, or :half."
     (:lg 3)
     (:xl 4)
     (:2xl 5)))
+
+(defun %encode-anchor (kw)
+  (ecase (or kw :top-left)
+    (:top-left 0)
+    (:top-right 1)
+    (:bottom-left 2)
+    (:bottom-right 3)
+    (:top-center 4)
+    (:bottom-center 5)))
+
+(defun %encode-object-fit (kw)
+  (ecase kw
+    (:contain 0)
+    (:cover 1)
+    (:fill 2)
+    (:scale-down 3)
+    (:none 4)))
+
+(defun %encode-scroll-strategy (kw)
+  (ecase (or kw :nearest)
+    (:top 0)
+    (:center 1)
+    (:bottom 2)
+    (:nearest 3)))
 
 (defun %encode-text-size (spec)
   (etypecase spec

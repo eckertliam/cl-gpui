@@ -1,27 +1,57 @@
 (in-package #:cl-gpui)
 
 ;;; ---------------------------------------------------------------------------
-;;; Events
+;;; Events & Propagation Control
 ;;; ---------------------------------------------------------------------------
 
+(defvar *current-event-actions* nil
+  "Bound dynamically during an event handler call to collect propagation flags.")
+
+(defun stop-propagation ()
+  "Prevent the current event from bubbling further up the GPUI element tree."
+  (when *current-event-actions*
+    (setf (car *current-event-actions*)
+          (logior (car *current-event-actions*) cl-gpui.ffi:+action-stop-propagation+)))
+  t)
+
+(defun prevent-default ()
+  "Prevent GPUI's default handling for the current event."
+  (when *current-event-actions*
+    (setf (car *current-event-actions*)
+          (logior (car *current-event-actions*) cl-gpui.ffi:+action-prevent-default+)))
+  t)
+
 (defstruct event
-  "An input event delivered from GPUI into a Common Lisp handler."
+  "An input or lifecycle event delivered from GPUI into a Common Lisp handler."
   (kind :unknown :type keyword)
   (x 0.0f0 :type single-float)
   (y 0.0f0 :type single-float)
   (delta-x 0.0f0 :type single-float)
   (delta-y 0.0f0 :type single-float)
-  (button :left :type keyword)
+  (button :left :type (or null keyword))
   (click-count 0 :type fixnum)
   (modifiers nil :type list)
   (hovered-p nil :type boolean)
+  (is-held-p nil :type boolean)
+  (prefer-character-input-p nil :type boolean)
+  (scroll-is-lines-p nil :type boolean)
+  (scroll-phase :moved :type keyword)
+  (bounds-x 0.0f0 :type single-float)
+  (bounds-y 0.0f0 :type single-float)
+  (bounds-width 0.0f0 :type single-float)
+  (bounds-height 0.0f0 :type single-float)
+  (range-start nil :type (or null integer))
+  (range-end nil :type (or null integer))
+  (appearance :light :type keyword)
   (key nil :type (or null string))
-  (key-char nil :type (or null string)))
+  (key-char nil :type (or null string))
+  (text nil :type (or null string)))
 
 (defun shift-p (ev) (not (null (member :shift (event-modifiers ev)))))
 (defun control-p (ev) (not (null (member :control (event-modifiers ev)))))
 (defun alt-p (ev) (not (null (member :alt (event-modifiers ev)))))
 (defun platform-p (ev) (not (null (member :platform (event-modifiers ev)))))
+(defun function-p (ev) (not (null (member :function (event-modifiers ev)))))
 
 (defun %decode-event-kind (code)
   (case code
@@ -31,6 +61,15 @@
     (#.cl-gpui.ffi:+event-hover+ :hover)
     (#.cl-gpui.ffi:+event-key-down+ :key-down)
     (#.cl-gpui.ffi:+event-scroll+ :scroll)
+    (#.cl-gpui.ffi:+event-key-up+ :key-up)
+    (#.cl-gpui.ffi:+event-mouse-move+ :mouse-move)
+    (#.cl-gpui.ffi:+event-modifiers-changed+ :modifiers-changed)
+    (#.cl-gpui.ffi:+event-focus-in+ :focus-in)
+    (#.cl-gpui.ffi:+event-focus-out+ :focus-out)
+    (#.cl-gpui.ffi:+event-bounds-changed+ :bounds-changed)
+    (#.cl-gpui.ffi:+event-text-input+ :text-input)
+    (#.cl-gpui.ffi:+event-text-mark+ :text-mark)
+    (#.cl-gpui.ffi:+event-appearance-changed+ :appearance-changed)
     (otherwise :unknown)))
 
 (defun %decode-button (code)
@@ -38,7 +77,24 @@
     (0 :left)
     (1 :right)
     (2 :middle)
-    (otherwise :navigate)))
+    (3 :navigate)
+    (otherwise nil)))
+
+(defun %decode-scroll-phase (code)
+  (case code
+    (0 :started)
+    (1 :moved)
+    (2 :ended)
+    (3 :cancelled)
+    (otherwise :moved)))
+
+(defun %decode-appearance (code)
+  (case code
+    (0 :light)
+    (1 :vibrant-light)
+    (2 :dark)
+    (3 :vibrant-dark)
+    (otherwise :light)))
 
 (defun %decode-modifiers (bits)
   (let ((mods nil))
@@ -46,6 +102,7 @@
     (when (plusp (logand bits cl-gpui.ffi:+mod-control+)) (push :control mods))
     (when (plusp (logand bits cl-gpui.ffi:+mod-alt+)) (push :alt mods))
     (when (plusp (logand bits cl-gpui.ffi:+mod-platform+)) (push :platform mods))
+    (when (plusp (logand bits cl-gpui.ffi:+mod-function+)) (push :function mods))
     (nreverse mods)))
 
 (defun %encode-modifiers (mods)
@@ -55,7 +112,8 @@
         (:shift (setf bits (logior bits cl-gpui.ffi:+mod-shift+)))
         ((:control :ctrl) (setf bits (logior bits cl-gpui.ffi:+mod-control+)))
         ((:alt :option) (setf bits (logior bits cl-gpui.ffi:+mod-alt+)))
-        ((:platform :super :cmd :meta) (setf bits (logior bits cl-gpui.ffi:+mod-platform+)))))))
+        ((:platform :super :cmd :meta) (setf bits (logior bits cl-gpui.ffi:+mod-platform+)))
+        ((:function :fn) (setf bits (logior bits cl-gpui.ffi:+mod-function+)))))))
 
 (defun %read-ffi-event (ptr)
   (cffi:with-foreign-slots ((cl-gpui.ffi::kind
@@ -67,8 +125,20 @@
                              cl-gpui.ffi::click-count
                              cl-gpui.ffi::modifiers
                              cl-gpui.ffi::hovered
+                             cl-gpui.ffi::is-held
+                             cl-gpui.ffi::prefer-character-input
+                             cl-gpui.ffi::scroll-is-lines
+                             cl-gpui.ffi::scroll-phase
+                             cl-gpui.ffi::bounds-x
+                             cl-gpui.ffi::bounds-y
+                             cl-gpui.ffi::bounds-w
+                             cl-gpui.ffi::bounds-h
+                             cl-gpui.ffi::range-start
+                             cl-gpui.ffi::range-end
+                             cl-gpui.ffi::appearance
                              cl-gpui.ffi::key
-                             cl-gpui.ffi::key-char)
+                             cl-gpui.ffi::key-char
+                             cl-gpui.ffi::text)
                             ptr (:struct cl-gpui.ffi:gpui-event-t))
     (make-event
      :kind (%decode-event-kind cl-gpui.ffi::kind)
@@ -80,10 +150,23 @@
      :click-count cl-gpui.ffi::click-count
      :modifiers (%decode-modifiers cl-gpui.ffi::modifiers)
      :hovered-p (not (zerop cl-gpui.ffi::hovered))
+     :is-held-p (not (zerop cl-gpui.ffi::is-held))
+     :prefer-character-input-p (not (zerop cl-gpui.ffi::prefer-character-input))
+     :scroll-is-lines-p (not (zerop cl-gpui.ffi::scroll-is-lines))
+     :scroll-phase (%decode-scroll-phase cl-gpui.ffi::scroll-phase)
+     :bounds-x cl-gpui.ffi::bounds-x
+     :bounds-y cl-gpui.ffi::bounds-y
+     :bounds-width cl-gpui.ffi::bounds-w
+     :bounds-height cl-gpui.ffi::bounds-h
+     :range-start (unless (minusp cl-gpui.ffi::range-start) cl-gpui.ffi::range-start)
+     :range-end (unless (minusp cl-gpui.ffi::range-end) cl-gpui.ffi::range-end)
+     :appearance (%decode-appearance cl-gpui.ffi::appearance)
      :key (unless (cffi:null-pointer-p cl-gpui.ffi::key)
             (cffi:foreign-string-to-lisp cl-gpui.ffi::key :encoding :utf-8))
      :key-char (unless (cffi:null-pointer-p cl-gpui.ffi::key-char)
-                 (cffi:foreign-string-to-lisp cl-gpui.ffi::key-char :encoding :utf-8)))))
+                 (cffi:foreign-string-to-lisp cl-gpui.ffi::key-char :encoding :utf-8))
+     :text (unless (cffi:null-pointer-p cl-gpui.ffi::text)
+             (cffi:foreign-string-to-lisp cl-gpui.ffi::text :encoding :utf-8)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pure-Lisp Element Tree Representation
@@ -97,22 +180,80 @@
   "A leaf text node."
   (content "" :type string))
 
+(defstruct (styled-text-node (:include element-node)
+                             (:constructor %make-styled-text-node))
+  "A multi-span styled text node."
+  (content "" :type string)
+  (runs nil :type list)
+  (font-family nil :type (or null string))
+  (color :white))
+
 (defstruct (div-node (:include element-node)
                      (:constructor %make-div-node (props children)))
-  "A styled flex container node."
+  "A styled flex/grid container node."
   (props nil :type list)
   (children nil :type list))
 
+(defstruct (canvas-node (:include element-node)
+                        (:constructor %make-canvas-node (props commands)))
+  "A batched 2D GPU canvas node."
+  (props nil :type list)
+  (commands nil :type list))
+
+(defstruct (child-view-node (:include element-node)
+                            (:constructor %make-child-view-node (view &optional props)))
+  "A mounted nested CLOS VIEW entity.
+When PROPS are supplied (e.g. `:flex-1 t :h :full`), GPUI caches the child view's
+subtree via `Entity::cached` and skips re-rendering it until it notifies."
+  (view nil)
+  (props nil :type list))
+
+(defstruct (uniform-list-node (:include element-node)
+                              (:constructor %make-uniform-list-node))
+  "A virtualized uniform-height scrollable list."
+  (id "cl-gpui-list" :type string)
+  (count 0 :type fixnum)
+  (item-fn nil)
+  (props nil :type list))
+
+(defstruct (anchored-node (:include element-node)
+                          (:constructor %make-anchored-node))
+  "An overlay positioned relative to window coordinates with automatic viewport fitting."
+  (x 0.0f0 :type single-float)
+  (y 0.0f0 :type single-float)
+  (anchor :top-left :type keyword)
+  (deferred-p t :type boolean)
+  (priority 1 :type fixnum)
+  (child nil))
+
+(defstruct (img-node (:include element-node)
+                     (:constructor %make-img-node))
+  "An image element loaded from a file path or URL."
+  (source "" :type string)
+  (object-fit nil :type (or null keyword))
+  (props nil :type list))
+
+(defstruct (svg-node (:include element-node)
+                     (:constructor %make-svg-node))
+  "An SVG vector icon element."
+  (path "" :type string)
+  (props nil :type list))
+
+(defun %view-p (x)
+  (let ((cls (find-class 'view nil)))
+    (and cls (typep x cls))))
+
 (defun %flatten-children (items)
-  "Recursively flatten nested lists of children, omitting NIL and coercing strings/numbers."
+  "Recursively flatten nested lists of children, omitting NIL, mounting VIEWs, and coercing text."
   (let ((acc nil))
     (labels ((walk (x)
-               (typecase x
-                 (null nil)
-                 (element-node (push x acc))
-                 (string (push (%make-text-node x) acc))
-                 (number (push (%make-text-node (princ-to-string x)) acc))
-                 (list (dolist (el x) (walk el)))
+               (cond
+                 ((null x) nil)
+                 ((typep x 'element-node) (push x acc))
+                 ((%view-p x) (push (%make-child-view-node x) acc))
+                 ((stringp x) (push (%make-text-node x) acc))
+                 ((numberp x) (push (%make-text-node (princ-to-string x)) acc))
+                 ((listp x) (dolist (el x) (walk el)))
                  (t (push (%make-text-node (princ-to-string x)) acc)))))
       (dolist (item items) (walk item)))
     (nreverse acc)))
@@ -123,9 +264,64 @@
                        (apply #'format nil string-or-format args)
                        (princ-to-string string-or-format))))
 
+(defun styled-text (text &key runs font-family (color :white))
+  "Construct a STYLED-TEXT-NODE with optional TEXT-RUN-SPEC list RUNS."
+  (%make-styled-text-node
+   :content (princ-to-string text)
+   :runs runs
+   :font-family font-family
+   :color color))
+
 (defun make-div (props &rest children)
   "Construct a DIV-NODE with property list PROPS and flattened CHILDREN."
   (%make-div-node props (%flatten-children children)))
+
+(defun make-canvas (props &rest commands)
+  "Construct a CANVAS-NODE with layout/event PROPS and flattened 2D draw COMMANDS."
+  (%make-canvas-node props (%flatten-canvas-commands commands)))
+
+(defun mount (view &rest style-props)
+  "Explicitly mount a nested CLOS VIEW instance.
+If STYLE-PROPS are provided (e.g. `:flex-1 t :h :full`), enables GPUI `Entity::cached`
+subtree caching so unchanged sibling views are skipped during parent redraws."
+  (%make-child-view-node view style-props))
+
+(defun make-uniform-list (props item-fn)
+  "Construct a UNIFORM-LIST-NODE. PROPS should include :ID and :COUNT plus style props."
+  (let ((id (or (getf props :id) "cl-gpui-list"))
+        (count (or (getf props :count) 0))
+        (style-props (alexandria:remove-from-plist props :id :count)))
+    (%make-uniform-list-node
+     :id (princ-to-string id)
+     :count count
+     :item-fn item-fn
+     :props style-props)))
+
+(defun make-anchored (props &optional child)
+  "Construct an ANCHORED-NODE overlay positioned at (:X :Y) with optional :ANCHOR and :PRIORITY."
+  (%make-anchored-node
+   :x (%float (or (getf props :x) 0.0f0))
+   :y (%float (or (getf props :y) 0.0f0))
+   :anchor (or (getf props :anchor) :top-left)
+   :deferred-p (getf props :deferred t)
+   :priority (or (getf props :priority) 1)
+   :child (first (%flatten-children (list child)))))
+
+(defun make-img (props)
+  "Construct an IMG-NODE from PROPS containing :SRC (or :SOURCE) and optional :FIT plus style props."
+  (let ((src (or (getf props :src) (getf props :source) ""))
+        (fit (or (getf props :fit) (getf props :object-fit)))
+        (style-props (alexandria:remove-from-plist props :src :source :fit :object-fit)))
+    (%make-img-node :source (princ-to-string src)
+                    :object-fit fit
+                    :props style-props)))
+
+(defun make-svg (props)
+  "Construct an SVG-NODE from PROPS containing :PATH plus style props."
+  (let ((path (or (getf props :path) ""))
+        (style-props (alexandria:remove-from-plist props :path)))
+    (%make-svg-node :path (princ-to-string path)
+                    :props style-props)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Lowering Pure-Lisp Element Trees to Rust GpuiNode* Pointers
@@ -150,7 +346,7 @@
     (loop for (key val) on props by #'cddr
           when val do
             (case key
-              (:id nil) ;; handled at node creation
+              (:id nil)
               ;; Flex
               (:flex
                (cond
@@ -170,6 +366,14 @@
                (cl-gpui.ffi:%gpui-node-flex-shrink ptr (%float val)))
               (:flex-1
                (when val (cl-gpui.ffi:%gpui-node-flex-1 ptr)))
+
+              ;; Grid
+              (:grid (cl-gpui.ffi:%gpui-node-grid ptr (not (null val))))
+              (:grid-cols (cl-gpui.ffi:%gpui-node-grid-cols ptr val))
+              (:grid-rows (cl-gpui.ffi:%gpui-node-grid-rows ptr val))
+              (:col-span (cl-gpui.ffi:%gpui-node-col-span ptr val))
+              (:row-span (cl-gpui.ffi:%gpui-node-row-span ptr val))
+
               ((:justify :justify-content)
                (cl-gpui.ffi:%gpui-node-justify-content ptr (%encode-justify val)))
               ((:items :align-items)
@@ -191,7 +395,7 @@
               ((:min-h :min-height) (%apply-length-fn #'cl-gpui.ffi:%gpui-node-min-height ptr val))
               ((:max-h :max-height) (%apply-length-fn #'cl-gpui.ffi:%gpui-node-max-height ptr val))
 
-              ;; Spacing (collected so shorthand + per-side combine cleanly)
+              ;; Spacing
               ((:p :padding) (setf p val))
               (:px (setf px val))
               (:py (setf py val))
@@ -207,12 +411,14 @@
               (:mb (setf mb val))
               (:ml (setf ml val))
 
-              ;; Positioning
+              ;; Positioning & Layering
               (:position (cl-gpui.ffi:%gpui-node-position ptr (%encode-position val)))
               (:top (setf top (%float val)))
               (:right (setf right (%float val)))
               (:bottom (setf bottom (%float val)))
               (:left (setf left (%float val)))
+              (:z-index (cl-gpui.ffi:%gpui-node-z-index ptr val))
+              (:tab-index (cl-gpui.ffi:%gpui-node-tab-index ptr val))
 
               ;; Appearance
               ((:bg :background) (%apply-color-fn #'cl-gpui.ffi:%gpui-node-bg ptr val))
@@ -240,8 +446,11 @@
               (:font-family (cl-gpui.ffi:%gpui-node-font-family ptr (princ-to-string val)))
               (:text-align (cl-gpui.ffi:%gpui-node-text-align ptr (%encode-text-align val)))
               (:line-height (cl-gpui.ffi:%gpui-node-line-height ptr (%float val)))
+              (:truncate (cl-gpui.ffi:%gpui-node-truncate ptr (not (null val))))
+              (:whitespace
+               (cl-gpui.ffi:%gpui-node-whitespace-nowrap ptr (eq val :nowrap)))
 
-              ;; Interactive state styles (nested or flat)
+              ;; Interactive state styles
               (:hover
                (loop for (hk hv) on val by #'cddr
                      when hv do
@@ -275,16 +484,25 @@
                (cl-gpui.ffi:%gpui-node-on-mouse-down ptr (funcall register-callback val)))
               (:on-mouse-up
                (cl-gpui.ffi:%gpui-node-on-mouse-up ptr (funcall register-callback val)))
+              (:on-mouse-move
+               (cl-gpui.ffi:%gpui-node-on-mouse-move ptr (funcall register-callback val)))
               (:on-hover
                (cl-gpui.ffi:%gpui-node-on-hover ptr (funcall register-callback val)))
               (:on-key-down
                (cl-gpui.ffi:%gpui-node-on-key-down ptr (funcall register-callback val)))
+              (:capture-key-down
+               (cl-gpui.ffi:%gpui-node-capture-key-down ptr (funcall register-callback val)))
+              (:on-key-up
+               (cl-gpui.ffi:%gpui-node-on-key-up ptr (funcall register-callback val)))
+              (:on-modifiers-changed
+               (cl-gpui.ffi:%gpui-node-on-modifiers-changed ptr (funcall register-callback val)))
               (:on-scroll
                (cl-gpui.ffi:%gpui-node-on-scroll ptr (funcall register-callback val)))
+              (:on-bounds
+               (cl-gpui.ffi:%gpui-node-on-bounds ptr (funcall register-callback val)))
               (otherwise
                (error 'gpui-error :message (format nil "Unknown element property: ~S" key)))))
 
-    ;; Apply aggregated edge/inset/overflow properties
     (multiple-value-bind (et er eb el) (%resolve-edges p px py pt pr pb pl)
       (when et (cl-gpui.ffi:%gpui-node-padding ptr et er eb el)))
     (multiple-value-bind (et er eb el) (%resolve-edges m mx my mt mr mb ml)
@@ -302,13 +520,35 @@
                                       (%encode-overflow overflow-x)
                                       (%encode-overflow overflow-y)))))
 
-(defun %lower-node (node register-callback)
+(defun %lower-node (node register-callback &key window-id register-list-callback)
   "Lower a pure-Lisp ELEMENT-NODE tree into an owned Rust GpuiNode* pointer.
 Frees any partially constructed subtree automatically on non-local exit."
   (etypecase node
     (null (cffi:null-pointer))
     (string (cl-gpui.ffi:%gpui-node-text node))
     (text-node (cl-gpui.ffi:%gpui-node-text (text-node-content node)))
+    (styled-text-node
+     (let* ((fg (coerce-color (styled-text-node-color node)))
+            (fam (styled-text-node-font-family node))
+            (ptr (if fam
+                     (cffi:with-foreign-string (c-fam fam :encoding :utf-8)
+                       (cl-gpui.ffi:%gpui-node-styled-text
+                        (styled-text-node-content node) c-fam
+                        (color-r fg) (color-g fg) (color-b fg) (color-a fg)))
+                     (cl-gpui.ffi:%gpui-node-styled-text
+                      (styled-text-node-content node) (cffi:null-pointer)
+                      (color-r fg) (color-g fg) (color-b fg) (color-a fg))))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (%emit-text-runs #'cl-gpui.ffi:%gpui-styled-text-add-run
+                               ptr
+                               (styled-text-node-content node)
+                               (styled-text-node-runs node))
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
     (div-node
      (let* ((id (getf (div-node-props node) :id))
             (ptr (if id
@@ -320,9 +560,100 @@ Frees any partially constructed subtree automatically on non-local exit."
             (progn
               (%apply-div-props ptr (div-node-props node) register-callback)
               (dolist (child (div-node-children node))
-                (let ((child-ptr (%lower-node child register-callback)))
+                (let ((child-ptr (%lower-node child register-callback
+                                              :window-id window-id
+                                              :register-list-callback register-list-callback)))
                   (unless (cffi:null-pointer-p child-ptr)
                     (cl-gpui.ffi:%gpui-node-child ptr child-ptr))))
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (canvas-node
+     (let* ((id (getf (canvas-node-props node) :id))
+            (ptr (if id
+                     (cffi:with-foreign-string (cstr (princ-to-string id) :encoding :utf-8)
+                       (cl-gpui.ffi:%gpui-node-canvas cstr))
+                     (cl-gpui.ffi:%gpui-node-canvas (cffi:null-pointer))))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (%apply-div-props ptr (canvas-node-props node) register-callback)
+              (%emit-canvas-commands ptr (canvas-node-commands node))
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (child-view-node
+     (let* ((child-view (child-view-node-view node))
+            (child-id (%ensure-child-view-mounted child-view window-id))
+            (ptr (cl-gpui.ffi:%gpui-node-child-view child-id))
+            (props (child-view-node-props node))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (when props
+                (%apply-div-props ptr props register-callback))
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (uniform-list-node
+     (let* ((cb-id (if register-list-callback
+                       (funcall register-list-callback (uniform-list-node-item-fn node))
+                       0))
+            (ptr (cl-gpui.ffi:%gpui-node-uniform-list
+                  (uniform-list-node-id node)
+                  (uniform-list-node-count node)
+                  cb-id))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (%apply-div-props ptr (uniform-list-node-props node) register-callback)
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (anchored-node
+     (let* ((ptr (cl-gpui.ffi:%gpui-node-anchored
+                  (anchored-node-x node)
+                  (anchored-node-y node)
+                  (%encode-anchor (anchored-node-anchor node))
+                  (anchored-node-deferred-p node)
+                  (anchored-node-priority node)))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (when (anchored-node-child node)
+                (let ((child-ptr (%lower-node (anchored-node-child node) register-callback
+                                              :window-id window-id
+                                              :register-list-callback register-list-callback)))
+                  (unless (cffi:null-pointer-p child-ptr)
+                    (cl-gpui.ffi:%gpui-node-child ptr child-ptr))))
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (img-node
+     (let* ((fit (img-node-object-fit node))
+            (ptr (cl-gpui.ffi:%gpui-node-img
+                  (img-node-source node)
+                  (not (null fit))
+                  (if fit (%encode-object-fit fit) 0)))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (%apply-div-props ptr (img-node-props node) register-callback)
+              (setf transferred t)
+              ptr)
+         (unless transferred
+           (cl-gpui.ffi:%gpui-node-free ptr)))))
+    (svg-node
+     (let* ((ptr (cl-gpui.ffi:%gpui-node-svg (svg-node-path node)))
+            (transferred nil))
+       (unwind-protect
+            (progn
+              (%apply-div-props ptr (svg-node-props node) register-callback)
               (setf transferred t)
               ptr)
          (unless transferred

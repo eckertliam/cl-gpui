@@ -24,7 +24,7 @@
     `(list ,@(nreverse pairs))))
 
 (defmacro div (&rest args)
-  "Build a GPUI flex container node.
+  "Build a GPUI flex/grid container node.
 Usage:
   (div (:flex :col :gap 12 :bg #x1e1e2e :p 16)
     (text \"Hello\")
@@ -49,6 +49,41 @@ Usage:
   (if (and args (%props-form-p (first args)))
       `(make-div (list* :flex :row ,(%expand-props-list (first args))) ,@(rest args))
       `(make-div (list :flex :row) ,@args)))
+
+(defmacro canvas (&rest args)
+  "Build a batched 2D GPU canvas node.
+Usage:
+  (canvas (:size :full :bg :slate-950 :on-bounds #'handle-bounds)
+    (fill-rect 0 0 100 24 :indigo-600 :radius 4)
+    (draw-text 8 4 \"Hello GPU\" :font-size 14 :color :white))"
+  (if (and args (%props-form-p (first args)))
+      `(make-canvas ,(%expand-props-list (first args)) ,@(rest args))
+      `(make-canvas nil ,@args)))
+
+(defmacro uniform-list (props item-fn)
+  "Build a virtualized uniform-height scrollable list.
+Usage:
+  (uniform-list (:id \"rows\" :count 10000 :size :full)
+    (lambda (index) (div (:h 24) (text \"Row ~D\" index))))"
+  `(make-uniform-list ,(%expand-props-list props) ,item-fn))
+
+(defmacro anchored (props &body body)
+  "Build a floating overlay anchored at window coordinates (:X :Y) with viewport clamping.
+Usage:
+  (anchored (:x 120 :y 80 :anchor :top-left :priority 10)
+    (div (:bg :slate-800 :p 8 :rounded :md :shadow :lg) \"Tooltip\"))"
+  `(make-anchored ,(%expand-props-list props)
+                  ,(if (= 1 (length body))
+                       (first body)
+                       `(div () ,@body))))
+
+(defmacro img (props)
+  "Build an image element (`:src` path/URL, optional `:fit`, plus sizing/style props)."
+  `(make-img ,(%expand-props-list props)))
+
+(defmacro svg (props)
+  "Build an SVG vector icon element (`:path` plus `:size`, `:color`, and style props)."
+  `(make-svg ,(%expand-props-list props)))
 
 (defun %merge-props (defaults overrides)
   "Return a new plist with OVERRIDES taking precedence over DEFAULTS."

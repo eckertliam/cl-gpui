@@ -18,6 +18,8 @@
                              (:file "bindings")))
                (:file "color")
                (:file "style")
+               (:file "text")
+               (:file "canvas")
                (:file "node")
                (:file "dsl")
                (:file "view")
@@ -34,7 +36,8 @@
   :pathname "examples"
   :components ((:file "hello-world")
                (:file "counter")
-               (:file "todo")))
+               (:file "todo")
+               (:file "canvas-showcase")))
 
 (asdf:defsystem "cl-gpui/tests"
   :description "Unit and headless integration test suite for cl-gpui."

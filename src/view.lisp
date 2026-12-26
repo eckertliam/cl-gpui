@@ -1,7 +1,7 @@
 (in-package #:cl-gpui)
 
 ;;; ---------------------------------------------------------------------------
-;;; View & Callback Registries
+;;; View, Event Callback, and List-Item Callback Registries
 ;;; ---------------------------------------------------------------------------
 
 (defvar *registry-lock* (bt:make-lock "cl-gpui-registry"))
@@ -10,6 +10,9 @@
 
 (defvar *callbacks* (make-hash-table :test 'eql))
 (defvar *next-callback-id* 0)
+
+(defvar *list-callbacks* (make-hash-table :test 'eql))
+(defvar *next-list-callback-id* 0)
 
 (defvar *batching-updates-p* nil)
 (defvar *batched-views* nil)
@@ -29,19 +32,27 @@
               :documentation "Non-NIL while the view is mounted in a GPUI window.")
    (callback-ids :initform nil
                  :accessor %view-callback-ids
-                 :documentation "Event callback IDs owned by the most recent render frame."))
+                 :documentation "Per-frame event callback IDs owned by the most recent render.")
+   (list-callback-ids :initform nil
+                      :accessor %view-list-callback-ids
+                      :documentation "Per-frame uniform-list item callback IDs.")
+   (persistent-callback-ids :initform nil
+                            :accessor %view-persistent-callback-ids
+                            :documentation "Long-lived callback IDs (focus, blur, IME) freed on unmount."))
   (:documentation "Base CLOS class for GPUI views.
-Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNMOUNT)."))
+Subclasses implement RENDER and optionally ON-MOUNT, ON-UNMOUNT, ON-FOCUS, ON-BLUR,
+ON-TEXT-INPUT, and ON-TEXT-MARK. Any VIEW instance can be mounted either as a window
+root via OPEN-WINDOW or embedded directly as a child inside another view's element tree."))
 
 (defgeneric render (view)
-  (:documentation "Return the element tree (DIV-NODE, TEXT-NODE, string, or NIL) for VIEW."))
+  (:documentation "Return the element tree (DIV-NODE, CANVAS-NODE, STYLED-TEXT-NODE, etc.) for VIEW."))
 
 (defmethod render ((view view))
   (div (:size :full :flex :col :items :center :justify :center)
     (text "Empty view (~A)" (class-name (class-of view)))))
 
 (defgeneric on-mount (view window)
-  (:documentation "Called when VIEW is mounted as the root view of WINDOW."))
+  (:documentation "Called when VIEW is mounted inside WINDOW."))
 
 (defmethod on-mount ((view view) window)
   (declare (ignore window))
@@ -53,6 +64,32 @@ Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNM
 (defmethod on-unmount ((view view))
   nil)
 
+(defgeneric on-focus (view)
+  (:documentation "Called when VIEW's GPUI FocusHandle gains focus."))
+
+(defmethod on-focus ((view view))
+  nil)
+
+(defgeneric on-blur (view)
+  (:documentation "Called when VIEW's GPUI FocusHandle loses focus."))
+
+(defmethod on-blur ((view view))
+  nil)
+
+(defgeneric on-text-input (view text &key range-start range-end)
+  (:documentation "Called when OS text input / IME commits TEXT into VIEW."))
+
+(defmethod on-text-input ((view view) text &key range-start range-end)
+  (declare (ignore text range-start range-end))
+  nil)
+
+(defgeneric on-text-mark (view text &key range-start range-end)
+  (:documentation "Called when OS IME updates marked/composing TEXT in VIEW."))
+
+(defmethod on-text-mark ((view view) text &key range-start range-end)
+  (declare (ignore text range-start range-end))
+  nil)
+
 (defun %register-view (view)
   (bt:with-lock-held (*registry-lock*)
     (or (%view-id view)
@@ -61,11 +98,52 @@ Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNM
                 (gethash id *views*) view)
           id))))
 
+(defun %register-persistent-callback (view fn)
+  (check-type fn function)
+  (bt:with-lock-held (*registry-lock*)
+    (let ((cb-id (incf *next-callback-id*)))
+      (setf (gethash cb-id *callbacks*) (cons view fn))
+      (push cb-id (%view-persistent-callback-ids view))
+      cb-id)))
+
+(defun %install-view-focus-hooks (view)
+  (let* ((view-id (%register-view view))
+         (focus-cb (%register-persistent-callback
+                    view (lambda (ev)
+                           (declare (ignore ev))
+                           (on-focus view))))
+         (blur-cb (%register-persistent-callback
+                   view (lambda (ev)
+                          (declare (ignore ev))
+                          (on-blur view)))))
+    (when (running-p)
+      (cl-gpui.ffi:%gpui-view-set-focus-callbacks view-id focus-cb blur-cb))))
+
+(defun %ensure-child-view-mounted (child-view window-id)
+  "Register and mark CHILD-VIEW mounted when embedded inside a parent view's element tree."
+  (check-type child-view view)
+  (let ((view-id (%register-view child-view)))
+    (unless (%view-mounted-p child-view)
+      (setf (%view-window-id child-view) window-id
+            (%view-mounted-p child-view) t)
+      (%install-view-focus-hooks child-view)
+      (on-mount child-view (and window-id (find-window window-id))))
+    view-id))
+
 (defun %clear-view-callbacks (view)
   (bt:with-lock-held (*registry-lock*)
     (dolist (cb-id (%view-callback-ids view))
       (remhash cb-id *callbacks*))
-    (setf (%view-callback-ids view) nil)))
+    (setf (%view-callback-ids view) nil)
+    (dolist (lcb-id (%view-list-callback-ids view))
+      (remhash lcb-id *list-callbacks*))
+    (setf (%view-list-callback-ids view) nil)))
+
+(defun %clear-persistent-callbacks (view)
+  (bt:with-lock-held (*registry-lock*)
+    (dolist (cb-id (%view-persistent-callback-ids view))
+      (remhash cb-id *callbacks*))
+    (setf (%view-persistent-callback-ids view) nil)))
 
 (defun %register-view-callback (view fn)
   (check-type fn function)
@@ -75,9 +153,21 @@ Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNM
       (push cb-id (%view-callback-ids view))
       cb-id)))
 
+(defun %register-list-callback (view fn)
+  (check-type fn function)
+  (bt:with-lock-held (*registry-lock*)
+    (let ((cb-id (incf *next-list-callback-id*)))
+      (setf (gethash cb-id *list-callbacks*) (cons view fn))
+      (push cb-id (%view-list-callback-ids view))
+      cb-id)))
+
 (defun %lookup-callback (cb-id)
   (bt:with-lock-held (*registry-lock*)
     (gethash cb-id *callbacks*)))
+
+(defun %lookup-list-callback (cb-id)
+  (bt:with-lock-held (*registry-lock*)
+    (gethash cb-id *list-callbacks*)))
 
 (defun %unregister-view (view-id)
   (let ((view (bt:with-lock-held (*registry-lock*)
@@ -85,6 +175,7 @@ Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNM
                   (remhash view-id *views*)))))
     (when view
       (%clear-view-callbacks view)
+      (%clear-persistent-callbacks view)
       (setf (%view-mounted-p view) nil
             (%view-window-id view) nil)
       (on-unmount view))))
@@ -100,11 +191,53 @@ Subclasses should implement a method on RENDER (and optionally ON-MOUNT / ON-UNM
     (alexandria:hash-table-values *views*)))
 
 ;;; ---------------------------------------------------------------------------
+;;; OS Text Input / IME Configuration
+;;; ---------------------------------------------------------------------------
+
+(defun enable-text-input (view &key (enabled t) on-input)
+  "Enable or disable OS IME / text input handling (`EntityInputHandler`) for VIEW.
+Committed text invokes ON-INPUT (if provided) or the CLOS generic functions
+ON-TEXT-INPUT and ON-TEXT-MARK."
+  (check-type view view)
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let* ((view-id (%register-view view))
+         (cb-id (if enabled
+                    (%register-persistent-callback
+                     view
+                     (lambda (ev)
+                       (if on-input
+                           (funcall on-input ev)
+                           (case (event-kind ev)
+                             (:text-input
+                              (on-text-input view (or (event-text ev) "")
+                                             :range-start (event-range-start ev)
+                                             :range-end (event-range-end ev)))
+                             (:text-mark
+                              (on-text-mark view (or (event-text ev) "")
+                                            :range-start (event-range-start ev)
+                                            :range-end (event-range-end ev)))))))
+                    0)))
+    (%check-ffi-status (cl-gpui.ffi:%gpui-view-set-text-input view-id (not (null enabled)) cb-id)
+                       'enable-text-input))
+  view)
+
+(defun set-ime-cursor-bounds (view x y width height)
+  "Update the window-space cursor rectangle reported to OS IME candidate windows for VIEW."
+  (check-type view view)
+  (when (and (running-p) (%view-id view))
+    (%check-ffi-status (cl-gpui.ffi:%gpui-view-set-ime-bounds
+                        (%view-id view)
+                        (%float x) (%float y) (%float width) (%float height))
+                       'set-ime-cursor-bounds))
+  view)
+
+;;; ---------------------------------------------------------------------------
 ;;; Reactivity & Batched Updates
 ;;; ---------------------------------------------------------------------------
 
 (defun notify (view)
-  "Schedule a re-render for VIEW.
+  "Schedule a re-render for VIEW (and only VIEW's own GPUI entity subtree).
 Safe to call from GPUI event callbacks as well as background SLIME/SLY REPL threads."
   (when (and view (%view-mounted-p view) (%view-id view))
     (if *batching-updates-p*
@@ -191,11 +324,7 @@ is specified on that slot."
          ,@options)
        ,@(loop for writer in reactive-writers
                collect
-               (if (and (consp writer) (eq (car writer) 'setf))
-                   `(defmethod ,writer :after (new-value (view ,name))
-                      (declare (ignore new-value))
-                      (notify view))
-                   `(defmethod ,writer :after (new-value (view ,name))
-                      (declare (ignore new-value))
-                      (notify view))))
+               `(defmethod ,writer :after (new-value (view ,name))
+                  (declare (ignore new-value))
+                  (notify view)))
        (find-class ',name))))

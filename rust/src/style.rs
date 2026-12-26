@@ -1,8 +1,8 @@
 //! C-ABI style structs, enums, and conversions into GPUI types.
 
 use gpui::{
-    CursorStyle, DefiniteLength, Fill, FontWeight, Hsla, Length, Rgba, TextAlign, px, relative,
-    rems,
+    Anchor, CursorStyle, DefiniteLength, Fill, FontStyle, FontWeight, Hsla, Length, ObjectFit,
+    Rgba, ScrollStrategy, TextAlign, px, relative, rems,
 };
 
 #[repr(C)]
@@ -12,6 +12,30 @@ pub struct GpuiRgba {
     pub g: f32,
     pub b: f32,
     pub a: f32,
+}
+
+impl GpuiRgba {
+    pub const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    pub const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
+    pub fn to_bits(self) -> [u32; 4] {
+        [
+            self.r.to_bits(),
+            self.g.to_bits(),
+            self.b.to_bits(),
+            self.a.to_bits(),
+        ]
+    }
 }
 
 impl From<GpuiRgba> for Hsla {
@@ -176,6 +200,13 @@ pub fn cursor_from_u32(v: u32) -> CursorStyle {
         3 => CursorStyle::OpenHand,
         4 => CursorStyle::ClosedHand,
         5 => CursorStyle::OperationNotAllowed,
+        6 => CursorStyle::Crosshair,
+        7 => CursorStyle::ResizeLeftRight,
+        8 => CursorStyle::ResizeUpDown,
+        9 => CursorStyle::ResizeColumn,
+        10 => CursorStyle::ResizeRow,
+        11 => CursorStyle::ResizeUpLeftDownRight,
+        12 => CursorStyle::ResizeUpRightDownLeft,
         _ => CursorStyle::Arrow,
     }
 }
@@ -194,11 +225,49 @@ pub fn font_weight_from_u16(w: u16) -> FontWeight {
     }
 }
 
+pub fn font_style_from_u32(v: u32) -> FontStyle {
+    match v {
+        1 => FontStyle::Italic,
+        2 => FontStyle::Oblique,
+        _ => FontStyle::Normal,
+    }
+}
+
 pub fn text_align_from_u32(v: u32) -> TextAlign {
     match v {
         1 => TextAlign::Center,
         2 => TextAlign::Right,
         _ => TextAlign::Left,
+    }
+}
+
+pub fn anchor_from_u32(v: u32) -> Anchor {
+    match v {
+        1 => Anchor::TopRight,
+        2 => Anchor::BottomLeft,
+        3 => Anchor::BottomRight,
+        4 => Anchor::TopCenter,
+        5 => Anchor::BottomCenter,
+        _ => Anchor::TopLeft,
+    }
+}
+
+pub fn object_fit_from_u32(v: u32) -> ObjectFit {
+    match v {
+        1 => ObjectFit::Cover,
+        2 => ObjectFit::Fill,
+        3 => ObjectFit::ScaleDown,
+        4 => ObjectFit::None,
+        _ => ObjectFit::Contain,
+    }
+}
+
+pub fn scroll_strategy_from_u32(v: u32) -> ScrollStrategy {
+    match v {
+        1 => ScrollStrategy::Center,
+        2 => ScrollStrategy::Bottom,
+        3 => ScrollStrategy::Nearest,
+        _ => ScrollStrategy::Top,
     }
 }
 
@@ -249,6 +318,12 @@ pub struct NodeStyle {
     pub gap_x: Option<f32>,
     pub gap_y: Option<f32>,
 
+    pub grid: bool,
+    pub grid_cols: Option<u16>,
+    pub grid_rows: Option<u16>,
+    pub col_span: Option<u16>,
+    pub row_span: Option<u16>,
+
     pub width: Option<GpuiLength>,
     pub height: Option<GpuiLength>,
     pub min_width: Option<GpuiLength>,
@@ -279,6 +354,11 @@ pub struct NodeStyle {
     pub font_family: Option<String>,
     pub text_align: Option<TextAlign>,
     pub line_height: Option<f32>,
+    pub truncate: bool,
+    pub whitespace_nowrap: bool,
+
+    pub tab_index: Option<isize>,
+    pub z_index: Option<usize>,
 
     pub hover: StateStyle,
     pub active: StateStyle,

@@ -45,6 +45,18 @@
     (is (approx= 1.0f0 (ui:length-spec-value l-full)))
     (is (= 0 (ui:length-spec-tag l-auto)))))
 
+(test utf8-offset-conversions
+  (let ((s (format nil "~C~C~C" (code-char #x03BB) (code-char #x2192) (code-char #x03B1))))
+    ;; λ (2 bytes) + → (3 bytes) + α (2 bytes) = 7 UTF-8 bytes
+    (is (= 3 (length s)))
+    (is (= 7 (cl-gpui::%string-utf8-byte-length s)))
+    (is (= 2 (cl-gpui::%string-utf8-byte-length s 0 1)))
+    (is (= 5 (cl-gpui::%string-utf8-byte-length s 0 2)))
+    (is (= 0 (cl-gpui::%utf8-byte-index-to-char-index s 0)))
+    (is (= 1 (cl-gpui::%utf8-byte-index-to-char-index s 2)))
+    (is (= 2 (cl-gpui::%utf8-byte-index-to-char-index s 5)))
+    (is (= 3 (cl-gpui::%utf8-byte-index-to-char-index s 7)))))
+
 (test dsl-tree-construction-and-flattening
   (let* ((items '("alpha" "beta"))
          (tree (ui:vstack (:id "root" :gap 8 :bg :slate-900)
@@ -57,14 +69,40 @@
     (is (typep tree 'ui:div-node))
     (is (eq :col (getf (cl-gpui::div-node-props tree) :flex)))
     (is (string= "root" (getf (cl-gpui::div-node-props tree) :id)))
-    ;; nil omitted, 2 loop items flattened -> 1 header + 2 items + 1 spacer + 1 button = 5 children
     (is (= 5 (length (cl-gpui::div-node-children tree))))
     (is (string= "Header 1"
                  (cl-gpui::text-node-content (first (cl-gpui::div-node-children tree)))))
-    ;; button override took precedence over default :bg :indigo-600
     (let ((btn (fifth (cl-gpui::div-node-children tree))))
       (is (eq :emerald-500 (getf (cl-gpui::div-node-props btn) :bg)))
       (is (eq :pointer (getf (cl-gpui::div-node-props btn) :cursor))))))
+
+(test advanced-dsl-primitives-construct
+  (let* ((st (ui:styled-text "hello world"
+               :color :white
+               :runs (list (ui:text-run 5 :color :indigo-500 :font-weight :bold :underline :red :underline-wavy t)
+                           (ui:text-run 6 :color :slate-300 :font-style :italic))))
+         (cv (ui:canvas (:id "c1" :size :full)
+               (ui:fill-rect 0 0 10 20 :red :radius :sm)
+               nil
+               (list (ui:stroke-line 0 0 10 10 :white :width 2)
+                     (ui:draw-text 4 4 "hi" :color :white))))
+         (ul (ui:uniform-list (:id "u1" :count 5000 :size :full)
+               (lambda (i) (ui:text "~D" i))))
+         (an (ui:anchored (:x 12 :y 34 :anchor :bottom-right :priority 5)
+               (ui:div () "Popup")))
+         (im (ui:img (:src "logo.png" :fit :cover :w 64 :h 64)))
+         (sv (ui:svg (:path "icon.svg" :size 16 :color :white))))
+    (is (typep st 'ui:styled-text-node))
+    (is (= 2 (length (cl-gpui::styled-text-node-runs st))))
+    (is (typep cv 'ui:canvas-node))
+    (is (= 3 (length (cl-gpui::canvas-node-commands cv))))
+    (is (typep ul 'ui:uniform-list-node))
+    (is (= 5000 (cl-gpui::uniform-list-node-count ul)))
+    (is (typep an 'ui:anchored-node))
+    (is (eq :bottom-right (cl-gpui::anchored-node-anchor an)))
+    (is (typep im 'ui:img-node))
+    (is (eq :cover (cl-gpui::img-node-object-fit im)))
+    (is (typep sv 'ui:svg-node))))
 
 (ui:defview sample-reactive-view ()
   ((count :initarg :count :initform 0 :accessor sample-count)
@@ -74,10 +112,8 @@
   (let ((v (make-instance 'sample-reactive-view :count 10))
         (notify-count 0))
     (is (typep v 'ui:view))
-    ;; Simulate mounted state and observe batching
     (setf (cl-gpui::%view-id v) 999
           (cl-gpui::%view-mounted-p v) t)
-    ;; Inside with-batched-updates, multiple mutations coalesce into a single entry
     (let ((cl-gpui::*batching-updates-p* t)
           (cl-gpui::*batched-views* nil))
       (incf (sample-count v))

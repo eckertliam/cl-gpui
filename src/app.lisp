@@ -20,6 +20,9 @@
 (defvar *dispatch-table* (make-hash-table :test 'eql))
 (defvar *next-dispatch-id* 0)
 
+(defvar *timer-table* (make-hash-table :test 'eql))
+(defvar *next-timer-id* 0)
+
 (defun running-p ()
   "Return T if the GPUI application loop is currently active."
   (not (null *running-p*)))
@@ -56,7 +59,6 @@
 ;;; ---------------------------------------------------------------------------
 
 (cffi:defcallback %render-trampoline :pointer ((view-id :uint64) (window-id :uint64))
-  (declare (ignore window-id))
   (handler-case
       (let ((view (find-view view-id)))
         (if (null view)
@@ -64,26 +66,68 @@
             (progn
               (%clear-view-callbacks view)
               (let ((tree (render view)))
-                (%lower-node tree (lambda (fn) (%register-view-callback view fn)))))))
+                (%lower-node tree
+                             (lambda (fn) (%register-view-callback view fn))
+                             :window-id window-id
+                             :register-list-callback (lambda (fn) (%register-list-callback view fn)))))))
     (error (c)
       (%record-callback-error 'render c)
       (if (eq *callback-error-policy* :render-error-view)
           (ignore-errors (%lower-node (%make-error-fallback-node c) (constantly 0)))
           (cffi:null-pointer)))))
 
-(cffi:defcallback %event-trampoline :void ((callback-id :uint64)
-                                           (view-id :uint64)
-                                           (window-id :uint64)
-                                           (event-ptr :pointer))
+(cffi:defcallback %event-trampoline :uint32 ((callback-id :uint64)
+                                             (view-id :uint64)
+                                             (window-id :uint64)
+                                             (event-ptr :pointer))
   (declare (ignore view-id window-id))
   (handler-case
       (let ((entry (%lookup-callback callback-id)))
-        (when entry
-          (let ((fn (cdr entry))
-                (ev (%read-ffi-event event-ptr)))
-            (funcall fn ev))))
+        (if (null entry)
+            0
+            (let* ((fn (cdr entry))
+                   (ev (%read-ffi-event event-ptr))
+                   (*current-event-actions* (list 0)))
+              (let ((ret (funcall fn ev)))
+                (case ret
+                  (:stop (stop-propagation))
+                  (:prevent-default (prevent-default)))
+                (car *current-event-actions*)))))
     (error (c)
-      (%record-callback-error 'event c))))
+      (%record-callback-error 'event c)
+      0)))
+
+(cffi:defcallback %list-item-trampoline :pointer ((callback-id :uint64)
+                                                  (view-id :uint64)
+                                                  (window-id :uint64)
+                                                  (index :size))
+  (declare (ignore view-id))
+  (handler-case
+      (let ((entry (%lookup-list-callback callback-id)))
+        (if (null entry)
+            (cffi:null-pointer)
+            (let* ((view (car entry))
+                   (fn (cdr entry))
+                   (item-node (funcall fn index)))
+              (%lower-node item-node
+                           (lambda (cb) (%register-view-callback view cb))
+                           :window-id window-id
+                           :register-list-callback (lambda (cb) (%register-list-callback view cb))))))
+    (error (c)
+      (%record-callback-error 'list-item c)
+      (cffi:null-pointer))))
+
+(cffi:defcallback %timer-trampoline :void ((timer-id :uint64))
+  (handler-case
+      (let ((entry (bt:with-lock-held (*registry-lock*)
+                     (let ((e (gethash timer-id *timer-table*)))
+                       (when (and e (not (cdr e)))
+                         (remhash timer-id *timer-table*))
+                       e))))
+        (when entry
+          (funcall (car entry))))
+    (error (c)
+      (%record-callback-error 'timer c))))
 
 (cffi:defcallback %dispatch-trampoline :void ((thunk-id :uint64))
   (handler-case
@@ -115,7 +159,7 @@
       (%record-callback-error 'on-ready c))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Public Runtime API
+;;; Public Runtime, Clipboard, Timer & REPL API
 ;;; ---------------------------------------------------------------------------
 
 (defun %install-callbacks ()
@@ -125,14 +169,20 @@
                                     (cffi:callback %dispatch-trampoline)
                                     (cffi:callback %view-drop-trampoline)
                                     (cffi:callback %window-close-trampoline))
-   'set-callbacks))
+   'set-callbacks)
+  (%check-ffi-status
+   (cl-gpui.ffi:%gpui-set-extra-callbacks (cffi:callback %list-item-trampoline)
+                                          (cffi:callback %timer-trampoline))
+   'set-extra-callbacks))
 
 (defun %reset-runtime-state ()
   (bt:with-lock-held (*registry-lock*)
     (clrhash *views*)
     (clrhash *callbacks*)
+    (clrhash *list-callbacks*)
     (clrhash *windows*)
-    (clrhash *dispatch-table*)))
+    (clrhash *dispatch-table*)
+    (clrhash *timer-table*)))
 
 (defun dispatch (fn)
   "Schedule zero-argument function FN to execute on the GPUI main UI thread.
@@ -145,6 +195,76 @@ Safe to call from background threads such as a SLIME/SLY REPL."
                 (setf (gethash next *dispatch-table*) fn)
                 next))))
     (%check-ffi-status (cl-gpui.ffi:%gpui-dispatch id) 'dispatch))
+  t)
+
+(defun %start-timer (delay-ms fn repeating)
+  (check-type fn function)
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((id (bt:with-lock-held (*registry-lock*)
+              (let ((next (incf *next-timer-id*)))
+                (setf (gethash next *timer-table*) (cons fn repeating))
+                next))))
+    (%check-ffi-status (cl-gpui.ffi:%gpui-timer-start id (max 1 (round delay-ms)) repeating)
+                       'timer-start)
+    id))
+
+(defun after (delay-ms fn)
+  "Invoke zero-argument FN once on the GPUI UI thread after DELAY-MS milliseconds.
+Returns a timer ID that can be passed to CANCEL-TIMER."
+  (%start-timer delay-ms fn nil))
+
+(defun every (interval-ms fn)
+  "Invoke zero-argument FN repeatedly on the GPUI UI thread every INTERVAL-MS milliseconds.
+Returns a timer ID that can be passed to CANCEL-TIMER."
+  (%start-timer interval-ms fn t))
+
+(defun cancel-timer (timer-id)
+  "Cancel a timer previously scheduled with AFTER or EVERY."
+  (bt:with-lock-held (*registry-lock*)
+    (remhash timer-id *timer-table*))
+  (when (running-p)
+    (%check-ffi-status (cl-gpui.ffi:%gpui-timer-cancel timer-id) 'cancel-timer))
+  t)
+
+(defun %read-owned-c-string (ptr)
+  (unless (cffi:null-pointer-p ptr)
+    (unwind-protect
+         (cffi:foreign-string-to-lisp ptr :encoding :utf-8)
+      (cl-gpui.ffi:%gpui-string-free ptr))))
+
+(defun clipboard-read ()
+  "Read plain text from the OS clipboard, or return NIL if empty/unavailable."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%read-owned-c-string (cl-gpui.ffi:%gpui-clipboard-read)))
+
+(defun clipboard-write (text)
+  "Write TEXT to the OS clipboard."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-clipboard-write (princ-to-string text)) 'clipboard-write)
+  text)
+
+(defun primary-selection-read ()
+  "Read plain text from the X11/Wayland primary selection, or return NIL."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%read-owned-c-string (cl-gpui.ffi:%gpui-primary-read)))
+
+(defun primary-selection-write (text)
+  "Write TEXT to the X11/Wayland primary selection."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-primary-write (princ-to-string text))
+                     'primary-selection-write)
+  text)
+
+(defun open-url (url)
+  "Ask the operating system to open URL in the default browser/application."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-open-url (princ-to-string url)) 'open-url)
   t)
 
 (defun quit ()
@@ -175,3 +295,10 @@ Pass :HEADLESS T to run without a display server or GPU (for tests and CI)."
 (defun run-headless (on-ready)
   "Start GPUI in headless mode (no display server or GPU required) and invoke ON-READY."
   (run on-ready :headless t))
+
+(defun start-in-background (on-ready &key (headless nil))
+  "Launch GPUI on a dedicated background thread (useful from SLIME/SLY on Linux).
+Note: On macOS, AppKit requires GPUI to run on the OS main thread (thread 0);
+use `trivial-main-thread:call-in-main-thread` with `ui:run` on macOS."
+  (bt:make-thread (lambda () (run on-ready :headless headless))
+                  :name "cl-gpui-event-loop"))

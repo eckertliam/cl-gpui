@@ -37,6 +37,10 @@
     (is (stringp ver))
     (is (plusp (length ver)))))
 
+;;; ---------------------------------------------------------------------------
+;;; 1. Reactive DEFVIEW & Background Thread Notify
+;;; ---------------------------------------------------------------------------
+
 (ui:defview headless-counter-view ()
   ((count :initarg :count :initform 0 :accessor hc-count)
    (renders :initform nil :accessor hc-renders :reactive nil)))
@@ -58,25 +62,27 @@
                  (bt:make-thread
                   (lambda ()
                     (unwind-protect
-                         (progn
-                           ;; Wait for initial render frame
-                           (when (wait-until (lambda () (member 1 (hc-renders view)))
-                                             :timeout 4.0)
-                             ;; Mutate reactive slot from a background thread (like SLIME/SLY!)
-                             (setf (hc-count view) 42)
-                             (wait-until (lambda () (member 42 (hc-renders view)))
-                                         :timeout 4.0)))
+                         (when (wait-until (lambda () (member 1 (hc-renders view))) :timeout 4.0)
+                           (setf (hc-count view) 42)
+                           (wait-until (lambda () (member 42 (hc-renders view))) :timeout 4.0))
                       (ui:quit)))
                   :name "headless-reactive-driver"))))))
-    (when driver-thread
-      (bt:join-thread driver-thread))
+    (when driver-thread (bt:join-thread driver-thread))
     (is (member 1 (hc-renders view)))
     (is (member 42 (hc-renders view)))
     (is (null ui:*last-callback-error*))))
 
+;;; ---------------------------------------------------------------------------
+;;; 2. Click, KeyDown, KeyUp, MouseMove, Scroll & Capture + StopPropagation
+;;; ---------------------------------------------------------------------------
+
 (ui:defview headless-interactive-view ()
   ((clicks :initform nil :accessor hi-clicks :reactive nil)
-   (keys :initform nil :accessor hi-keys :reactive nil)
+   (keys-down :initform nil :accessor hi-keys-down :reactive nil)
+   (keys-up :initform nil :accessor hi-keys-up :reactive nil)
+   (moves :initform nil :accessor hi-moves :reactive nil)
+   (scrolls :initform nil :accessor hi-scrolls :reactive nil)
+   (captured :initform nil :accessor hi-captured :reactive nil)
    (rendered-p :initform nil :accessor hi-rendered-p :reactive nil)))
 
 (defmethod ui:render ((view headless-interactive-view))
@@ -84,13 +90,18 @@
   (ui:div (:id "interactive-root"
            :size :full
            :bg :slate-800
-           :on-click (lambda (ev)
-                       (push ev (hi-clicks view)))
-           :on-key-down (lambda (ev)
-                          (push ev (hi-keys view))))
-    "Click or press key"))
+           :capture-key-down (lambda (ev)
+                               (push (ui:event-key ev) (hi-captured view))
+                               (when (string= (ui:event-key ev) "g")
+                                 (ui:stop-propagation)))
+           :on-click (lambda (ev) (push ev (hi-clicks view)))
+           :on-mouse-move (lambda (ev) (push ev (hi-moves view)))
+           :on-scroll (lambda (ev) (push ev (hi-scrolls view)))
+           :on-key-down (lambda (ev) (push ev (hi-keys-down view)))
+           :on-key-up (lambda (ev) (push ev (hi-keys-up view))))
+    "Interactive surface"))
 
-(test headless-click-and-key-events
+(test headless-rich-input-and-propagation
   (let ((view (make-instance 'headless-interactive-view))
         (driver-thread nil))
     (with-watchdog 8.0
@@ -103,26 +114,263 @@
                     (lambda ()
                       (unwind-protect
                            (when (wait-until (lambda () (hi-rendered-p view)) :timeout 4.0)
-                             ;; Allow layout/prepaint pass to settle on headless timer
-                             (sleep 0.1)
+                             (sleep 0.05)
                              (ui:dispatch-click win 150 100 :button :left)
+                             (ui:dispatch-mouse-move win 120 80 :button :left :modifiers '(:shift))
+                             (ui:dispatch-scroll win 150 100 0 -24 :lines nil)
                              (ui:dispatch-key win "a" :modifiers '(:shift))
+                             (ui:dispatch-key-up win "a" :modifiers '(:shift))
+                             ;; "g" is intercepted by capture-key-down + stop-propagation
+                             (ui:dispatch-key win "g" :modifiers '(:control))
                              (wait-until (lambda ()
-                                           (and (hi-clicks view) (hi-keys view)))
+                                           (and (hi-clicks view)
+                                                (hi-moves view)
+                                                (hi-scrolls view)
+                                                (hi-keys-down view)
+                                                (hi-keys-up view)
+                                                (member "g" (hi-captured view) :test #'string=)))
                                          :timeout 4.0))
                         (ui:quit)))
                     :name "headless-input-driver")))))))
-    (when driver-thread
-      (bt:join-thread driver-thread))
+    (when driver-thread (bt:join-thread driver-thread))
     (is (= 1 (length (hi-clicks view))))
-    (let ((click-ev (first (hi-clicks view))))
-      (is (eq :click (ui:event-kind click-ev)))
-      (is (eq :left (ui:event-button click-ev))))
-    (is (= 1 (length (hi-keys view))))
-    (let ((key-ev (first (hi-keys view))))
-      (is (eq :key-down (ui:event-kind key-ev)))
-      (is (string= "a" (ui:event-key key-ev)))
-      (is (ui:shift-p key-ev)))))
+    (is (eq :click (ui:event-kind (first (hi-clicks view)))))
+    (is (plusp (length (hi-moves view))))
+    (is (eq :mouse-move (ui:event-kind (first (hi-moves view)))))
+    (is (plusp (length (hi-scrolls view))))
+    (is (eq :scroll (ui:event-kind (first (hi-scrolls view)))))
+    (is (approx= -24.0f0 (ui:event-delta-y (first (hi-scrolls view)))))
+    (is (not (ui:event-scroll-is-lines-p (first (hi-scrolls view)))))
+    ;; "a" reached on-key-down, "g" was stopped by capture-key-down!
+    (is (= 1 (length (hi-keys-down view))))
+    (is (string= "a" (ui:event-key (first (hi-keys-down view)))))
+    (is (ui:shift-p (first (hi-keys-down view))))
+    (is (= 1 (length (hi-keys-up view))))
+    (is (eq :key-up (ui:event-kind (first (hi-keys-up view)))))
+    (is (member "g" (hi-captured view) :test #'string=))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Styled Text, Text Shaping/Metrics & Hit-Testing (ASCII + Multibyte UTF-8)
+;;; ---------------------------------------------------------------------------
+
+(ui:defview text-metrics-view ()
+  ((rendered-p :initform nil :accessor tm-rendered-p :reactive nil)))
+
+(defmethod ui:render ((view text-metrics-view))
+  (setf (tm-rendered-p view) t)
+  (ui:vstack (:size :full :p 12 :bg :slate-900)
+    (ui:styled-text "hello world"
+      :color :white
+      :runs (list (ui:text-run 5 :color :indigo-400 :font-weight :bold)
+                  (ui:text-run 6 :color :emerald-500 :underline :emerald-500 :underline-wavy t)))))
+
+(test headless-styled-text-and-text-metrics
+  (let ((view (make-instance 'text-metrics-view))
+        (measured nil)
+        (x-mid nil)
+        (roundtrip-idx nil)
+        (unicode-idx nil)
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (let ((win (ui:open-window view :title "Text Metrics" :width 300 :height 200)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda () (tm-rendered-p view)) :timeout 4.0)
+                             (multiple-value-bind (w asc desc lh)
+                                 (ui:measure-text "hello world" :window win :font-size 14)
+                               (setf measured (list w asc desc lh)))
+                             (setf x-mid (ui:text-x-for-index "hello world" 5 :window win :font-size 14))
+                             (setf roundtrip-idx (ui:text-index-for-x "hello world" x-mid :window win :font-size 14))
+                             (let* ((u (format nil "~C~C~C"
+                                               (code-char #x03BB)
+                                               (code-char #x2192)
+                                               (code-char #x03B1)))
+                                    (ux (ui:text-x-for-index u 2 :window win :font-size 14)))
+                               (setf unicode-idx (ui:text-index-for-x u ux :window win :font-size 14))))
+                        (ui:quit)))
+                    :name "text-metrics-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (not (null measured)))
+    (is (> (first measured) 0.0f0))
+    (is (> (fourth measured) 0.0f0))
+    (is (> x-mid 0.0f0))
+    (is (= 5 roundtrip-idx))
+    (is (= 2 unicode-idx))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. 2D GPU Canvas, Bounds Reporting & Anchored Overlays
+;;; ---------------------------------------------------------------------------
+
+(ui:defview canvas-bounds-view ()
+  ((last-bounds :initform nil :accessor cb-last-bounds :reactive nil)))
+
+(defmethod ui:render ((view canvas-bounds-view))
+  (ui:div (:size :full :bg :slate-950)
+    (ui:canvas (:id "test-canvas"
+                :size :full
+                :on-bounds (lambda (ev)
+                             (setf (cb-last-bounds view)
+                                   (list (ui:event-bounds-x ev)
+                                         (ui:event-bounds-y ev)
+                                         (ui:event-bounds-width ev)
+                                         (ui:event-bounds-height ev)))))
+      (ui:fill-rect 10 10 120 40 :indigo-600 :border-color :white :border-width 1 :radius :md)
+      (ui:stroke-line 10 60 200 60 :emerald-500 :width 2)
+      (ui:draw-text 16 20 "GPU Canvas Text"
+        :font-size 14
+        :color :white
+        :runs (list (ui:text-run 3 :color :amber-500 :font-weight :bold))))
+    (ui:anchored (:x 50 :y 50 :anchor :top-left :priority 5)
+      (ui:div (:bg :slate-800 :p 8) "Floating Overlay"))))
+
+(test headless-canvas-bounds-and-anchored-overlay
+  (let ((view (make-instance 'canvas-bounds-view))
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window view :title "Canvas Test" :width 400 :height 260)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (wait-until (lambda () (not (null (cb-last-bounds view)))) :timeout 4.0)
+                      (ui:quit)))
+                  :name "canvas-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (not (null (cb-last-bounds view))))
+    (is (> (third (cb-last-bounds view)) 0.0f0))
+    (is (> (fourth (cb-last-bounds view)) 0.0f0))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Nested Child Views, Scoped Dirty Redraws, Focus Switching & IME
+;;; ---------------------------------------------------------------------------
+
+(ui:defview child-pane-view ()
+  ((label :initarg :label :initform "" :accessor cp-label)
+   (render-count :initform 0 :accessor cp-render-count :reactive nil)
+   (focused-events :initform nil :accessor cp-focus-events :reactive nil)
+   (committed-text :initform nil :accessor cp-committed-text :reactive nil)))
+
+(defmethod ui:on-focus ((view child-pane-view))
+  (push :focus (cp-focus-events view)))
+
+(defmethod ui:on-blur ((view child-pane-view))
+  (push :blur (cp-focus-events view)))
+
+(defmethod ui:on-text-input ((view child-pane-view) text &key range-start range-end)
+  (declare (ignore range-start range-end))
+  (push text (cp-committed-text view)))
+
+(defmethod ui:render ((view child-pane-view))
+  (incf (cp-render-count view))
+  (ui:div (:flex-1 t :h :full :bg :slate-800 :p 8)
+    (ui:text "~A" (cp-label view))))
+
+(ui:defview split-parent-view ()
+  ((pane-a :initarg :pane-a :accessor sp-pane-a)
+   (pane-b :initarg :pane-b :accessor sp-pane-b)
+   (parent-renders :initform 0 :accessor sp-parent-renders :reactive nil)))
+
+(defmethod ui:render ((view split-parent-view))
+  (incf (sp-parent-renders view))
+  (ui:hstack (:size :full)
+    (ui:mount (sp-pane-a view) :flex-1 t :h :full)
+    (ui:mount (sp-pane-b view) :flex-1 t :h :full)))
+
+(test headless-nested-views-scoped-notify-focus-and-ime
+  (let* ((a (make-instance 'child-pane-view :label "A-0"))
+         (b (make-instance 'child-pane-view :label "B-0"))
+         (parent (make-instance 'split-parent-view :pane-a a :pane-b b))
+         (a-focused-after-switch nil)
+         (b-focused-after-switch nil)
+         (b-renders-after-a-mutate nil)
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (let ((win (ui:open-window parent :title "Nested Views" :width 400 :height 200)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda ()
+                                               (and (plusp (cp-render-count a))
+                                                    (plusp (cp-render-count b))))
+                                             :timeout 4.0)
+                             (let ((a-before (cp-render-count a)))
+                               ;; Mutate ONLY pane-a — cached sibling pane-b must NOT re-render!
+                               (setf (cp-label a) "A-1")
+                               (wait-until (lambda () (> (cp-render-count a) a-before)) :timeout 4.0)
+                               (setf b-renders-after-a-mutate (cp-render-count b)))
+                             ;; Focus pane-b, verify focus state, enable IME, and dispatch text input
+                             (ui:enable-text-input b :enabled t)
+                             (ui:set-ime-cursor-bounds b 20 20 2 18)
+                             (ui:focus-view win b)
+                             (sleep 0.05)
+                             (setf a-focused-after-switch (ui:view-focused-p win a)
+                                   b-focused-after-switch (ui:view-focused-p win b))
+                             (ui:dispatch-text-input win b "λ-ime")
+                             (wait-until (lambda () (not (null (cp-committed-text b)))) :timeout 4.0))
+                        (ui:quit)))
+                    :name "nested-views-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (>= (cp-render-count a) 2))
+    (is (= 1 b-renders-after-a-mutate))
+    (is-false a-focused-after-switch)
+    (is-true b-focused-after-switch)
+    (is (member "λ-ime" (cp-committed-text b) :test #'string=))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Virtualized Uniform List (50,000 items)
+;;; ---------------------------------------------------------------------------
+
+(ui:defview big-list-view ()
+  ((rendered-indices :initform nil :accessor bl-rendered-indices :reactive nil)))
+
+(defmethod ui:render ((view big-list-view))
+  (ui:uniform-list (:id "big-list" :count 50000 :size :full :bg :slate-900)
+    (lambda (idx)
+      (pushnew idx (bl-rendered-indices view))
+      (ui:div (:h 24 :px 8) (ui:text "Row ~D" idx)))))
+
+(test headless-uniform-list-virtualization
+  (let ((view (make-instance 'big-list-view))
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window view :title "Uniform List" :width 300 :height 200)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until (lambda () (not (null (bl-rendered-indices view))))
+                                           :timeout 4.0)
+                           (ui:scroll-to-item "big-list" 25000 :strategy :top)
+                           (sleep 0.05))
+                      (ui:quit)))
+                  :name "uniform-list-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    ;; Rendered visible rows only — nowhere near 50,000!
+    (is (plusp (length (bl-rendered-indices view))))
+    (is (< (length (bl-rendered-indices view)) 200))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 7. Timers, Window Queries, Dispatch & Callback Error Boundary
+;;; ---------------------------------------------------------------------------
 
 (ui:defview failing-view ()
   ((should-fail-p :initarg :should-fail-p :initform t :accessor fv-should-fail-p)))
@@ -132,29 +380,50 @@
     (error "Intentional render boom"))
   (ui:div (:size :full) "Recovered"))
 
-(test headless-dispatch-and-error-boundary
+(test headless-timers-window-queries-dispatch-and-error-boundary
   (let ((view (make-instance 'failing-view :should-fail-p t))
         (dispatched-ran nil)
+        (after-ran nil)
+        (tick-count 0)
+        (win-dims nil)
+        (appearance nil)
+        (scale nil)
         (driver-thread nil)
         (ui:*callback-error-policy* :record))
     (with-watchdog 8.0
       (lambda ()
         (ui:run-headless
          (lambda ()
-           (ui:open-window view :title "Error Boundary Test" :width 300 :height 200)
-           (setf driver-thread
-                 (bt:make-thread
-                  (lambda ()
-                    (unwind-protect
-                         (progn
-                           (wait-until (lambda () (not (null ui:*last-callback-error*)))
-                                       :timeout 4.0)
-                           (ui:dispatch (lambda ()
-                                          (setf dispatched-ran t)))
-                           (wait-until (lambda () dispatched-ran) :timeout 4.0))
-                      (ui:quit)))
-                  :name "headless-dispatch-driver"))))))
-    (when driver-thread
-      (bt:join-thread driver-thread))
+           (let ((win (ui:open-window view :title "Error & Timer Test" :width 360 :height 240)))
+             (ui:after 20 (lambda () (setf after-ran t)))
+             (let ((tid nil))
+               (setf tid (ui:every 15 (lambda ()
+                                        (incf tick-count)
+                                        (when (>= tick-count 2)
+                                          (ui:cancel-timer tid))))))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (progn
+                             (wait-until (lambda () (not (null ui:*last-callback-error*)))
+                                         :timeout 4.0)
+                             (multiple-value-bind (x y w h) (ui:window-bounds win)
+                               (setf win-dims (list x y w h)))
+                             (setf appearance (ui:window-appearance win)
+                                   scale (ui:window-scale-factor win))
+                             (ui:dispatch (lambda () (setf dispatched-ran t)))
+                             (wait-until (lambda ()
+                                           (and dispatched-ran after-ran (>= tick-count 2)))
+                                         :timeout 4.0))
+                        (ui:quit)))
+                    :name "headless-dispatch-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
     (is-true dispatched-ran)
+    (is-true after-ran)
+    (is (>= tick-count 2))
+    (is (= 4 (length win-dims)))
+    (is (> (third win-dims) 0.0f0))
+    (is (member appearance '(:light :vibrant-light :dark :vibrant-dark)))
+    (is (> scale 0.0f0))
     (is (typep ui:*last-callback-error* 'error))))

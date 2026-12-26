@@ -54,6 +54,7 @@ handlers, or from a background REPL thread."
   (unless (running-p)
     (error 'gpui-not-running-error))
   (let ((view-id (%register-view view)))
+    (%install-view-focus-hooks view)
     (cffi:with-foreign-object (opts '(:struct cl-gpui.ffi:gpui-window-options-t))
       (cffi:with-foreign-string (c-title (or title "") :encoding :utf-8)
         (cffi:with-foreign-slots ((cl-gpui.ffi::title
@@ -107,8 +108,58 @@ handlers, or from a background REPL thread."
         (setf (%window-title win) title)))
     title))
 
+(defun toggle-fullscreen (window-or-id)
+  "Toggle native fullscreen mode on WINDOW-OR-ID."
+  (when (running-p)
+    (%check-ffi-status (cl-gpui.ffi:%gpui-window-toggle-fullscreen
+                        (%window-id-designator window-or-id))
+                       'toggle-fullscreen))
+  t)
+
+(defun minimize-window (window-or-id)
+  "Minimize WINDOW-OR-ID."
+  (when (running-p)
+    (%check-ffi-status (cl-gpui.ffi:%gpui-window-minimize (%window-id-designator window-or-id))
+                       'minimize-window))
+  t)
+
+(defun zoom-window (window-or-id)
+  "Maximize / zoom WINDOW-OR-ID."
+  (when (running-p)
+    (%check-ffi-status (cl-gpui.ffi:%gpui-window-zoom (%window-id-designator window-or-id))
+                       'zoom-window))
+  t)
+
+(defun window-bounds (window-or-id)
+  "Return (values x y width height) in logical pixels for WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (cffi:with-foreign-objects ((x :float) (y :float) (w :float) (h :float))
+    (%check-ffi-status (cl-gpui.ffi:%gpui-window-bounds
+                        (%window-id-designator window-or-id) x y w h)
+                       'window-bounds)
+    (values (cffi:mem-ref x :float)
+            (cffi:mem-ref y :float)
+            (cffi:mem-ref w :float)
+            (cffi:mem-ref h :float))))
+
+(defun window-appearance (window-or-id)
+  "Return the OS appearance keyword (:LIGHT, :VIBRANT-LIGHT, :DARK, :VIBRANT-DARK) for WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((code (cl-gpui.ffi:%gpui-window-appearance (%window-id-designator window-or-id))))
+    (when (minusp code)
+      (error 'gpui-ffi-error :operation 'window-appearance :message "failed to query appearance"))
+    (%decode-appearance code)))
+
+(defun window-scale-factor (window-or-id)
+  "Return the HiDPI scale factor (e.g. 1.0 or 2.0) of WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (cl-gpui.ffi:%gpui-window-scale-factor (%window-id-designator window-or-id)))
+
 (defun focus-view (window-or-id view)
-  "Move keyboard focus in WINDOW-OR-ID to VIEW."
+  "Move keyboard focus in WINDOW-OR-ID to VIEW (root or nested child view)."
   (when (and (running-p) (%view-id view))
     (%check-ffi-status (cl-gpui.ffi:%gpui-window-focus-view
                         (%window-id-designator window-or-id)
@@ -116,20 +167,67 @@ handlers, or from a background REPL thread."
                        'focus-view))
   view)
 
-(defun dispatch-click (window-or-id x y &key (button :left))
-  "Synthesize a mouse click at (X, Y) in WINDOW-OR-ID (useful in headless tests)."
+(defun view-focused-p (window-or-id view)
+  "Return T if VIEW's FocusHandle currently has keyboard focus in WINDOW-OR-ID."
+  (and (running-p)
+       (%view-id view)
+       (not (zerop (cl-gpui.ffi:%gpui-view-is-focused
+                    (%window-id-designator window-or-id)
+                    (%view-id view))))))
+
+(defun scroll-to-item (list-id index &key (strategy :nearest))
+  "Scroll the UNIFORM-LIST identified by LIST-ID to item INDEX.
+STRATEGY is one of :TOP, :CENTER, :BOTTOM, or :NEAREST."
   (unless (running-p)
     (error 'gpui-not-running-error))
-  (let ((btn-code (ecase button
-                    (:left 0)
-                    (:right 1)
-                    (:middle 2))))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-list-scroll-to
+                      (princ-to-string list-id)
+                      index
+                      (%encode-scroll-strategy strategy))
+                     'scroll-to-item)
+  t)
+
+;;; ---------------------------------------------------------------------------
+;;; Headless Testing & Automation Helpers
+;;; ---------------------------------------------------------------------------
+
+(defun dispatch-click (window-or-id x y &key (button :left))
+  "Synthesize a mouse click at (X, Y) in WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((btn-code (ecase button (:left 0) (:right 1) (:middle 2))))
     (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-click
                         (%window-id-designator window-or-id)
-                        (%float x)
-                        (%float y)
-                        btn-code)
+                        (%float x) (%float y) btn-code)
                        'dispatch-click))
+  t)
+
+(defun dispatch-mouse-move (window-or-id x y &key button modifiers)
+  "Synthesize a mouse-move event at (X, Y) in WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((btn-code (if button
+                      (ecase button (:left 0) (:right 1) (:middle 2))
+                      -1)))
+    (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-mouse-move
+                        (%window-id-designator window-or-id)
+                        (%float x) (%float y)
+                        btn-code
+                        (%encode-modifiers modifiers))
+                       'dispatch-mouse-move))
+  t)
+
+(defun dispatch-scroll (window-or-id x y dx dy &key (lines nil) modifiers)
+  "Synthesize a scroll event at (X, Y) with delta (DX, DY) in WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-scroll
+                      (%window-id-designator window-or-id)
+                      (%float x) (%float y)
+                      (%float dx) (%float dy)
+                      (not (null lines))
+                      (%encode-modifiers modifiers))
+                     'dispatch-scroll)
   t)
 
 (defun dispatch-key (window-or-id key &key modifiers)
@@ -141,4 +239,26 @@ handlers, or from a background REPL thread."
                       (princ-to-string key)
                       (%encode-modifiers modifiers))
                      'dispatch-key)
+  t)
+
+(defun dispatch-key-up (window-or-id key &key modifiers)
+  "Synthesize a key-up event for KEY in WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-key-up
+                      (%window-id-designator window-or-id)
+                      (princ-to-string key)
+                      (%encode-modifiers modifiers))
+                     'dispatch-key-up)
+  t)
+
+(defun dispatch-text-input (window-or-id view text)
+  "Synthesize an IME committed text-input event for VIEW in WINDOW-OR-ID."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-text-input
+                      (%window-id-designator window-or-id)
+                      (%view-id view)
+                      (princ-to-string text))
+                     'dispatch-text-input)
   t)

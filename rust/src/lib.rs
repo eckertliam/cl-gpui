@@ -3,35 +3,44 @@
 //! Safety contracts for all `extern "C"` entrypoints are documented in `include/gpui_ffi.h`.
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
+pub mod canvas;
 pub mod events;
 pub mod node;
 pub mod style;
+pub mod text;
 pub mod view;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, KeyDownEvent, Keystroke, MouseDownEvent,
-    MouseUpEvent, PlatformInput, TaskExt, TitlebarOptions, WeakEntity, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, KeyDownEvent, KeyUpEvent,
+    Keystroke, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
+    ScrollEvent, ScrollSource, TaskExt, TitlebarOptions, TouchPhase, UniformListScrollHandle,
+    WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
+use crate::canvas::CanvasCommand;
 use crate::events::{
-    CallbackTable, GpuiDispatchCallback, GpuiEventCallback, GpuiReadyCallback, GpuiRenderCallback,
-    GpuiViewDropCallback, GpuiWindowCloseCallback, bits_to_modifiers, callbacks, set_callbacks,
-    u32_to_mouse_button,
+    CallbackTable, GpuiDispatchCallback, GpuiEventCallback, GpuiListItemCallback,
+    GpuiReadyCallback, GpuiRenderCallback, GpuiTimerCallback, GpuiViewDropCallback,
+    GpuiWindowCloseCallback, appearance_to_u32, bits_to_modifiers, callbacks, set_callbacks,
+    set_extra_callbacks, u32_to_mouse_button,
 };
 use crate::node::GpuiNode;
 use crate::style::{
     Align, Corners, Edges, FlexDir, GpuiLength, GpuiRgba, Inset, Justify, OverflowKind,
-    PositionKind, ShadowKind, cursor_from_u32, font_weight_from_u16, text_align_from_u32,
+    PositionKind, ShadowKind, cursor_from_u32, font_weight_from_u16, scroll_strategy_from_u32,
+    text_align_from_u32,
 };
+use crate::text::{StyledRunSpec, shape_plain_line};
 use crate::view::LispView;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -39,16 +48,87 @@ static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
     static RUNTIME_REGISTRY: RefCell<RuntimeRegistry> = RefCell::new(RuntimeRegistry::default());
+    /// Active `(*mut Window, *mut App)` scoped while GPUI invokes a Lisp callback.
+    /// Allows synchronous queries (`measure_text`, `clipboard_read`, `window_bounds`, etc.)
+    /// called from inside a Lisp render/event callback to execute directly without deadlock.
+    static ACTIVE_CTX: Cell<Option<(*mut Window, *mut App)>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
 struct RuntimeRegistry {
     views: HashMap<u64, WeakEntity<LispView>>,
     windows: HashMap<u64, AnyWindowHandle>,
+    list_scroll_handles: HashMap<String, UniformListScrollHandle>,
+    active_timers: HashSet<u64>,
+    pending_text_input: HashMap<u64, (bool, Option<u64>)>,
+    pending_ime_bounds: HashMap<u64, Bounds<gpui::Pixels>>,
+    pending_focus_cbs: HashMap<u64, (Option<u64>, Option<u64>)>,
 }
 
 static COMMAND_TX: Mutex<Option<Sender<AppCommand>>> = Mutex::new(None);
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn with_active_context<R>(
+    window: &mut Window,
+    cx: &mut App,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<(*mut Window, *mut App)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_CTX.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ACTIVE_CTX.with(|c| c.replace(Some((window as *mut Window, cx as *mut App))));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn register_view_entity(view_id: u64, weak: WeakEntity<LispView>) {
+    RUNTIME_REGISTRY.with(|reg| {
+        reg.borrow_mut().views.insert(view_id, weak);
+    });
+}
+
+pub(crate) fn unregister_view_entity(view_id: u64) {
+    RUNTIME_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        reg.views.remove(&view_id);
+        reg.pending_text_input.remove(&view_id);
+        reg.pending_ime_bounds.remove(&view_id);
+        reg.pending_focus_cbs.remove(&view_id);
+    });
+}
+
+pub(crate) fn register_list_scroll_handle(
+    id: &str,
+    make: impl FnOnce() -> UniformListScrollHandle,
+) -> UniformListScrollHandle {
+    RUNTIME_REGISTRY.with(|reg| {
+        reg.borrow_mut()
+            .list_scroll_handles
+            .entry(id.to_owned())
+            .or_insert_with(make)
+            .clone()
+    })
+}
+
+fn apply_pending_view_config(view_id: u64, view: &mut LispView) {
+    RUNTIME_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        if let Some((enabled, cb_id)) = reg.pending_text_input.remove(&view_id) {
+            view.text_input_enabled = enabled;
+            view.ime_callback_id = cb_id;
+        }
+        if let Some(bounds) = reg.pending_ime_bounds.remove(&view_id) {
+            view.ime_cursor_bounds = bounds;
+        }
+        if let Some((on_focus, on_blur)) = reg.pending_focus_cbs.remove(&view_id) {
+            view.on_focus_cb = on_focus;
+            view.on_blur_cb = on_blur;
+        }
+    });
+}
 
 #[derive(Debug)]
 struct OwnedWindowOptions {
@@ -75,9 +155,38 @@ enum AppCommand {
         window_id: u64,
         title: String,
     },
+    WindowToggleFullscreen {
+        window_id: u64,
+    },
+    WindowMinimize {
+        window_id: u64,
+    },
+    WindowZoom {
+        window_id: u64,
+    },
+    OpenUrl {
+        url: String,
+    },
     FocusView {
         window_id: u64,
         view_id: u64,
+    },
+    ViewSetTextInput {
+        view_id: u64,
+        enabled: bool,
+        callback_id: Option<u64>,
+    },
+    ViewSetImeBounds {
+        view_id: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    ViewSetFocusCallbacks {
+        view_id: u64,
+        on_focus_cb: Option<u64>,
+        on_blur_cb: Option<u64>,
     },
     NotifyView {
         view_id: u64,
@@ -86,16 +195,111 @@ enum AppCommand {
     Dispatch {
         thunk_id: u64,
     },
+    ListScrollTo {
+        list_id: String,
+        index: usize,
+        strategy: u32,
+    },
+    TimerStart {
+        timer_id: u64,
+        delay_ms: u64,
+        repeating: bool,
+    },
+    TimerCancel {
+        timer_id: u64,
+    },
+    // Synchronous queries (used when called from a background/REPL thread)
+    QueryWindowBounds {
+        window_id: u64,
+        reply: mpsc::Sender<Option<(f32, f32, f32, f32)>>,
+    },
+    QueryWindowAppearance {
+        window_id: u64,
+        reply: mpsc::Sender<Option<u32>>,
+    },
+    QueryWindowScaleFactor {
+        window_id: u64,
+        reply: mpsc::Sender<Option<f32>>,
+    },
+    QueryViewFocused {
+        window_id: u64,
+        view_id: u64,
+        reply: mpsc::Sender<bool>,
+    },
+    QueryMeasureText {
+        window_id: u64,
+        text: String,
+        font_family: String,
+        font_size: f32,
+        weight: u16,
+        style: u32,
+        reply: mpsc::Sender<Option<(f32, f32, f32)>>,
+    },
+    QueryTextXForIndex {
+        window_id: u64,
+        text: String,
+        font_family: String,
+        font_size: f32,
+        weight: u16,
+        style: u32,
+        byte_index: usize,
+        reply: mpsc::Sender<Option<f32>>,
+    },
+    QueryTextIndexForX {
+        window_id: u64,
+        text: String,
+        font_family: String,
+        font_size: f32,
+        weight: u16,
+        style: u32,
+        x: f32,
+        reply: mpsc::Sender<Option<usize>>,
+    },
+    ClipboardRead {
+        primary: bool,
+        reply: mpsc::Sender<Option<String>>,
+    },
+    ClipboardWrite {
+        primary: bool,
+        text: String,
+    },
+    // Headless testing & automation
     DispatchClick {
         window_id: u64,
         x: f32,
         y: f32,
         button: u32,
     },
+    DispatchMouseMove {
+        window_id: u64,
+        x: f32,
+        y: f32,
+        button: Option<u32>,
+        modifiers: u32,
+    },
+    DispatchScroll {
+        window_id: u64,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        is_lines: bool,
+        modifiers: u32,
+    },
     DispatchKey {
         window_id: u64,
         key: String,
         modifiers: u32,
+    },
+    DispatchKeyUp {
+        window_id: u64,
+        key: String,
+        modifiers: u32,
+    },
+    DispatchTextInput {
+        window_id: u64,
+        view_id: u64,
+        text: String,
     },
     Quit,
 }
@@ -183,6 +387,17 @@ fn draw_headless_windows(cx: &mut AsyncApp) {
     }
 }
 
+fn lookup_window_handle(window_id: u64) -> Option<AnyWindowHandle> {
+    RUNTIME_REGISTRY.with(|reg| {
+        let reg = reg.borrow();
+        if window_id == 0 {
+            reg.windows.values().next().copied()
+        } else {
+            reg.windows.get(&window_id).copied()
+        }
+    })
+}
+
 fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
     match cmd {
         AppCommand::OpenWindow {
@@ -221,7 +436,11 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                 };
 
                 app.open_window(win_opts, move |window, cx| {
-                    let entity = cx.new(|cx| LispView::new(view_id, window_id, window, cx));
+                    let entity = cx.new(|cx| {
+                        let mut view = LispView::new(view_id, window_id, window, cx);
+                        apply_pending_view_config(view_id, &mut view);
+                        view
+                    });
                     let weak = entity.downgrade();
                     let handle = window.window_handle();
                     RUNTIME_REGISTRY.with(|reg| {
@@ -257,28 +476,117 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             false
         }
         AppCommand::SetWindowTitle { window_id, title } => {
-            let handle = RUNTIME_REGISTRY.with(|reg| reg.borrow().windows.get(&window_id).copied());
-            if let Some(handle) = handle {
+            if let Some(handle) = lookup_window_handle(window_id) {
                 let _ = handle.update(cx, |_, window, _| {
                     window.set_window_title(&title);
                 });
             }
             false
         }
+        AppCommand::WindowToggleFullscreen { window_id } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.toggle_fullscreen();
+                });
+            }
+            false
+        }
+        AppCommand::WindowMinimize { window_id } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.minimize_window();
+                });
+            }
+            false
+        }
+        AppCommand::WindowZoom { window_id } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.zoom_window();
+                });
+            }
+            false
+        }
+        AppCommand::OpenUrl { url } => {
+            cx.update(|app| app.open_url(&url));
+            false
+        }
         AppCommand::FocusView { window_id, view_id } => {
-            let (handle, weak) = RUNTIME_REGISTRY.with(|reg| {
-                let reg = reg.borrow();
-                (
-                    reg.windows.get(&window_id).copied(),
-                    reg.views.get(&view_id).cloned(),
-                )
-            });
+            let handle = lookup_window_handle(window_id);
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
             if let (Some(handle), Some(weak)) = (handle, weak) {
                 let _ = handle.update(cx, |_, window, cx| {
                     if let Some(entity) = weak.upgrade() {
                         let fh = entity.read(cx).focus_handle.clone();
                         window.focus(&fh, cx);
                     }
+                });
+                if headless {
+                    draw_headless_windows(cx);
+                }
+            }
+            false
+        }
+        AppCommand::ViewSetTextInput {
+            view_id,
+            enabled,
+            callback_id,
+        } => {
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            if let Some(weak) = weak {
+                let _ = weak.update(cx, |view, cx| {
+                    view.text_input_enabled = enabled;
+                    view.ime_callback_id = callback_id;
+                    cx.notify();
+                });
+                if headless {
+                    draw_headless_windows(cx);
+                }
+            } else {
+                RUNTIME_REGISTRY.with(|reg| {
+                    reg.borrow_mut()
+                        .pending_text_input
+                        .insert(view_id, (enabled, callback_id));
+                });
+            }
+            false
+        }
+        AppCommand::ViewSetImeBounds {
+            view_id,
+            x,
+            y,
+            w,
+            h,
+        } => {
+            let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            if let Some(weak) = weak {
+                let _ = weak.update(cx, |view, _| {
+                    view.ime_cursor_bounds = bounds;
+                });
+            } else {
+                RUNTIME_REGISTRY.with(|reg| {
+                    reg.borrow_mut().pending_ime_bounds.insert(view_id, bounds);
+                });
+            }
+            false
+        }
+        AppCommand::ViewSetFocusCallbacks {
+            view_id,
+            on_focus_cb,
+            on_blur_cb,
+        } => {
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            if let Some(weak) = weak {
+                let _ = weak.update(cx, |view, _| {
+                    view.on_focus_cb = on_focus_cb;
+                    view.on_blur_cb = on_blur_cb;
+                });
+            } else {
+                RUNTIME_REGISTRY.with(|reg| {
+                    reg.borrow_mut()
+                        .pending_focus_cbs
+                        .insert(view_id, (on_focus_cb, on_blur_cb));
                 });
             }
             false
@@ -329,14 +637,207 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             }
             false
         }
+        AppCommand::ListScrollTo {
+            list_id,
+            index,
+            strategy,
+        } => {
+            let handle = RUNTIME_REGISTRY
+                .with(|reg| reg.borrow().list_scroll_handles.get(&list_id).cloned());
+            if let Some(handle) = handle {
+                handle.scroll_to_item(index, scroll_strategy_from_u32(strategy));
+                if headless {
+                    draw_headless_windows(cx);
+                }
+            }
+            false
+        }
+        AppCommand::TimerStart {
+            timer_id,
+            delay_ms,
+            repeating,
+        } => {
+            RUNTIME_REGISTRY.with(|reg| {
+                reg.borrow_mut().active_timers.insert(timer_id);
+            });
+            let duration = Duration::from_millis(delay_ms.max(1));
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor().timer(duration).await;
+                    let still_active = RUNTIME_REGISTRY
+                        .with(|reg| reg.borrow().active_timers.contains(&timer_id));
+                    if !still_active {
+                        break;
+                    }
+                    if !repeating {
+                        RUNTIME_REGISTRY.with(|reg| {
+                            reg.borrow_mut().active_timers.remove(&timer_id);
+                        });
+                    }
+                    if let Some(cb) = callbacks().timer {
+                        cb(timer_id);
+                    }
+                    if !repeating {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            false
+        }
+        AppCommand::TimerCancel { timer_id } => {
+            RUNTIME_REGISTRY.with(|reg| {
+                reg.borrow_mut().active_timers.remove(&timer_id);
+            });
+            false
+        }
+        AppCommand::QueryWindowBounds { window_id, reply } => {
+            let res = lookup_window_handle(window_id).and_then(|h| {
+                h.update(cx, |_, window, _| {
+                    let b = window.bounds();
+                    (
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                    )
+                })
+                .ok()
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::QueryWindowAppearance { window_id, reply } => {
+            let res = lookup_window_handle(window_id).and_then(|h| {
+                h.update(cx, |_, window, _| appearance_to_u32(window.appearance()))
+                    .ok()
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::QueryWindowScaleFactor { window_id, reply } => {
+            let res = lookup_window_handle(window_id)
+                .and_then(|h| h.update(cx, |_, window, _| window.scale_factor()).ok());
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::QueryViewFocused {
+            window_id,
+            view_id,
+            reply,
+        } => {
+            let handle = lookup_window_handle(window_id);
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            let focused = match (handle, weak) {
+                (Some(handle), Some(weak)) => handle
+                    .update(cx, |_, window, cx| {
+                        weak.upgrade()
+                            .map(|e| e.read(cx).focus_handle.is_focused(window))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let _ = reply.send(focused);
+            false
+        }
+        AppCommand::QueryMeasureText {
+            window_id,
+            text,
+            font_family,
+            font_size,
+            weight,
+            style,
+            reply,
+        } => {
+            let res = lookup_window_handle(window_id).and_then(|h| {
+                h.update(cx, |_, window, _| {
+                    let shaped =
+                        shape_plain_line(window, &text, &font_family, font_size, weight, style);
+                    (
+                        f32::from(shaped.width()),
+                        f32::from(shaped.ascent),
+                        f32::from(shaped.descent),
+                    )
+                })
+                .ok()
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::QueryTextXForIndex {
+            window_id,
+            text,
+            font_family,
+            font_size,
+            weight,
+            style,
+            byte_index,
+            reply,
+        } => {
+            let res = lookup_window_handle(window_id).and_then(|h| {
+                h.update(cx, |_, window, _| {
+                    let shaped =
+                        shape_plain_line(window, &text, &font_family, font_size, weight, style);
+                    let idx = byte_index.min(text.len());
+                    f32::from(shaped.x_for_index(idx))
+                })
+                .ok()
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::QueryTextIndexForX {
+            window_id,
+            text,
+            font_family,
+            font_size,
+            weight,
+            style,
+            x,
+            reply,
+        } => {
+            let res = lookup_window_handle(window_id).and_then(|h| {
+                h.update(cx, |_, window, _| {
+                    let shaped =
+                        shape_plain_line(window, &text, &font_family, font_size, weight, style);
+                    shaped.closest_index_for_x(px(x))
+                })
+                .ok()
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::ClipboardRead { primary, reply } => {
+            let res = cx.update(|app| {
+                let item = if primary {
+                    app.read_from_primary()
+                } else {
+                    app.read_from_clipboard()
+                };
+                item.and_then(|i| i.text())
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::ClipboardWrite { primary, text } => {
+            cx.update(|app| {
+                let item = ClipboardItem::new_string(text);
+                if primary {
+                    app.write_to_primary(item);
+                } else {
+                    app.write_to_clipboard(item);
+                }
+            });
+            false
+        }
         AppCommand::DispatchClick {
             window_id,
             x,
             y,
             button,
         } => {
-            let handle = RUNTIME_REGISTRY.with(|reg| reg.borrow().windows.get(&window_id).copied());
-            if let Some(handle) = handle {
+            if let Some(handle) = lookup_window_handle(window_id) {
                 let btn = u32_to_mouse_button(button);
                 let pos = point(px(x), px(y));
                 let _ = handle.update(cx, |_, window, cx| {
@@ -360,6 +861,63 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                         cx,
                     );
                 });
+                if headless {
+                    draw_headless_windows(cx);
+                }
+            }
+            false
+        }
+        AppCommand::DispatchMouseMove {
+            window_id,
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let pos = point(px(x), px(y));
+                let pressed_button = button.map(u32_to_mouse_button);
+                let mods = bits_to_modifiers(modifiers);
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: pos,
+                            pressed_button,
+                            modifiers: mods,
+                        }),
+                        cx,
+                    );
+                });
+            }
+            false
+        }
+        AppCommand::DispatchScroll {
+            window_id,
+            x,
+            y,
+            dx,
+            dy,
+            is_lines,
+            modifiers,
+        } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let delta = if is_lines {
+                    ScrollDelta::Lines(point(dx, dy))
+                } else {
+                    ScrollDelta::Pixels(point(px(dx), px(dy)))
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(x), px(y)),
+                            delta,
+                            modifiers: bits_to_modifiers(modifiers),
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::default(),
+                        }),
+                        cx,
+                    );
+                });
             }
             false
         }
@@ -368,8 +926,7 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             key,
             modifiers,
         } => {
-            let handle = RUNTIME_REGISTRY.with(|reg| reg.borrow().windows.get(&window_id).copied());
-            if let Some(handle) = handle {
+            if let Some(handle) = lookup_window_handle(window_id) {
                 let mods = bits_to_modifiers(modifiers);
                 let key_char = if key.chars().count() == 1 {
                     Some(key.clone())
@@ -393,11 +950,61 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             }
             false
         }
+        AppCommand::DispatchKeyUp {
+            window_id,
+            key,
+            modifiers,
+        } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let mods = bits_to_modifiers(modifiers);
+                let key_char = if key.chars().count() == 1 {
+                    Some(key.clone())
+                } else {
+                    None
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::KeyUp(KeyUpEvent {
+                            keystroke: Keystroke {
+                                modifiers: mods,
+                                key,
+                                key_char,
+                            },
+                        }),
+                        cx,
+                    );
+                });
+            }
+            false
+        }
+        AppCommand::DispatchTextInput {
+            window_id,
+            view_id,
+            text,
+        } => {
+            let handle = lookup_window_handle(window_id);
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            if let (Some(handle), Some(weak)) = (handle, weak) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| {
+                            view.trigger_text_input(&text, window, cx);
+                        });
+                    }
+                });
+            }
+            false
+        }
         AppCommand::Quit => {
             RUNTIME_REGISTRY.with(|reg| {
                 let mut reg = reg.borrow_mut();
                 reg.views.clear();
                 reg.windows.clear();
+                reg.list_scroll_handles.clear();
+                reg.active_timers.clear();
+                reg.pending_text_input.clear();
+                reg.pending_ime_bounds.clear();
+                reg.pending_focus_cbs.clear();
             });
             cx.update(|app| app.quit());
             true
@@ -418,8 +1025,19 @@ pub extern "C" fn gpui_version() -> *const c_char {
 pub extern "C" fn gpui_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
         Some(cstr) => cstr.as_ptr(),
-        None => std::ptr::null(),
+        None => ptr::null(),
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_string_free(s: *mut c_char) {
+    ffi_guard((), || {
+        if !s.is_null() {
+            unsafe {
+                drop(CString::from_raw(s));
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -431,13 +1049,27 @@ pub extern "C" fn gpui_set_callbacks(
     window_close_cb: Option<GpuiWindowCloseCallback>,
 ) -> i32 {
     ffi_guard(-1, || {
+        let existing = callbacks();
         set_callbacks(CallbackTable {
             render: render_cb,
             event: event_cb,
             dispatch: dispatch_cb,
             view_drop: view_drop_cb,
             window_close: window_close_cb,
+            list_item: existing.list_item,
+            timer: existing.timer,
         });
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_set_extra_callbacks(
+    list_item_cb: Option<GpuiListItemCallback>,
+    timer_cb: Option<GpuiTimerCallback>,
+) -> i32 {
+    ffi_guard(-1, || {
+        set_extra_callbacks(list_item_cb, timer_cb);
         0
     })
 }
@@ -482,6 +1114,11 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
             let mut reg = reg.borrow_mut();
             reg.views.clear();
             reg.windows.clear();
+            reg.list_scroll_handles.clear();
+            reg.active_timers.clear();
+            reg.pending_text_input.clear();
+            reg.pending_ime_bounds.clear();
+            reg.pending_focus_cbs.clear();
         });
         0
     })
@@ -548,9 +1185,98 @@ pub unsafe extern "C" fn gpui_window_set_title(window_id: u64, title: *const c_c
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_toggle_fullscreen(window_id: u64) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::WindowToggleFullscreen { window_id })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_minimize(window_id: u64) -> i32 {
+    ffi_guard(-1, || send_command(AppCommand::WindowMinimize { window_id }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_zoom(window_id: u64) -> i32 {
+    ffi_guard(-1, || send_command(AppCommand::WindowZoom { window_id }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_open_url(url: *const c_char) -> i32 {
+    ffi_guard(-1, || {
+        let Some(url) = (unsafe { cstr_to_string(url) }) else {
+            set_last_error("gpui_open_url: url is null or invalid UTF-8");
+            return -1;
+        };
+        send_command(AppCommand::OpenUrl { url })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_window_focus_view(window_id: u64, view_id: u64) -> i32 {
     ffi_guard(-1, || {
         send_command(AppCommand::FocusView { window_id, view_id })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_view_set_text_input(
+    view_id: u64,
+    enabled: bool,
+    callback_id: u64,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::ViewSetTextInput {
+            view_id,
+            enabled,
+            callback_id: if callback_id == 0 {
+                None
+            } else {
+                Some(callback_id)
+            },
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_view_set_ime_bounds(
+    view_id: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::ViewSetImeBounds {
+            view_id,
+            x,
+            y,
+            w,
+            h,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_view_set_focus_callbacks(
+    view_id: u64,
+    on_focus_cb: u64,
+    on_blur_cb: u64,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::ViewSetFocusCallbacks {
+            view_id,
+            on_focus_cb: if on_focus_cb == 0 {
+                None
+            } else {
+                Some(on_focus_cb)
+            },
+            on_blur_cb: if on_blur_cb == 0 {
+                None
+            } else {
+                Some(on_blur_cb)
+            },
+        })
     })
 }
 
@@ -570,6 +1296,375 @@ pub extern "C" fn gpui_dispatch(thunk_id: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_list_scroll_to(
+    list_id: *const c_char,
+    index: usize,
+    strategy: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let Some(list_id) = (unsafe { cstr_to_string(list_id) }) else {
+            return -1;
+        };
+        send_command(AppCommand::ListScrollTo {
+            list_id,
+            index,
+            strategy,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_timer_start(timer_id: u64, delay_ms: u64, repeating: bool) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::TimerStart {
+            timer_id,
+            delay_ms,
+            repeating,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_timer_cancel(timer_id: u64) -> i32 {
+    ffi_guard(-1, || send_command(AppCommand::TimerCancel { timer_id }))
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous Queries (UI-thread direct via ACTIVE_CTX, or off-thread oneshot)
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_window_bounds(
+    window_id: u64,
+    out_x: *mut f32,
+    out_y: *mut f32,
+    out_w: *mut f32,
+    out_h: *mut f32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let bounds = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            let b = win.bounds();
+            Some((
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            ))
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::QueryWindowBounds { window_id, reply }) != 0 {
+                return -1;
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let Some((x, y, w, h)) = bounds else {
+            return -1;
+        };
+        unsafe {
+            if !out_x.is_null() {
+                *out_x = x;
+            }
+            if !out_y.is_null() {
+                *out_y = y;
+            }
+            if !out_w.is_null() {
+                *out_w = w;
+            }
+            if !out_h.is_null() {
+                *out_h = h;
+            }
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_appearance(window_id: u64) -> i32 {
+    ffi_guard(-1, || {
+        if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            return appearance_to_u32(win.appearance()) as i32;
+        }
+        let (reply, rx) = mpsc::channel();
+        if send_command(AppCommand::QueryWindowAppearance { window_id, reply }) != 0 {
+            return -1;
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .ok()
+            .flatten()
+            .map(|v| v as i32)
+            .unwrap_or(-1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_scale_factor(window_id: u64) -> f32 {
+    ffi_guard(1.0, || {
+        if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            return win.scale_factor();
+        }
+        let (reply, rx) = mpsc::channel();
+        if send_command(AppCommand::QueryWindowScaleFactor { window_id, reply }) != 0 {
+            return 1.0;
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .ok()
+            .flatten()
+            .unwrap_or(1.0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_view_is_focused(window_id: u64, view_id: u64) -> i32 {
+    ffi_guard(0, || {
+        if let Some((win_ptr, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            let app = unsafe { &*app_ptr };
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            let focused = weak
+                .and_then(|w| w.upgrade())
+                .map(|e| e.read(app).focus_handle.is_focused(win))
+                .unwrap_or(false);
+            return i32::from(focused);
+        }
+        let (reply, rx) = mpsc::channel();
+        if send_command(AppCommand::QueryViewFocused {
+            window_id,
+            view_id,
+            reply,
+        }) != 0
+        {
+            return 0;
+        }
+        i32::from(rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_measure_text(
+    window_id: u64,
+    text: *const c_char,
+    font_family: *const c_char,
+    font_size: f32,
+    weight: u16,
+    style: u32,
+    out_width: *mut f32,
+    out_ascent: *mut f32,
+    out_descent: *mut f32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
+        let metrics = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
+            Some((
+                f32::from(shaped.width()),
+                f32::from(shaped.ascent),
+                f32::from(shaped.descent),
+            ))
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::QueryMeasureText {
+                window_id,
+                text,
+                font_family,
+                font_size,
+                weight,
+                style,
+                reply,
+            }) != 0
+            {
+                return -1;
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let Some((w, asc, desc)) = metrics else {
+            return -1;
+        };
+        unsafe {
+            if !out_width.is_null() {
+                *out_width = w;
+            }
+            if !out_ascent.is_null() {
+                *out_ascent = asc;
+            }
+            if !out_descent.is_null() {
+                *out_descent = desc;
+            }
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_text_x_for_index(
+    window_id: u64,
+    text: *const c_char,
+    font_family: *const c_char,
+    font_size: f32,
+    weight: u16,
+    style: u32,
+    byte_index: usize,
+    out_x: *mut f32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
+        let x = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
+            Some(f32::from(shaped.x_for_index(byte_index.min(text.len()))))
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::QueryTextXForIndex {
+                window_id,
+                text,
+                font_family,
+                font_size,
+                weight,
+                style,
+                byte_index,
+                reply,
+            }) != 0
+            {
+                return -1;
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let Some(x) = x else {
+            return -1;
+        };
+        unsafe {
+            if !out_x.is_null() {
+                *out_x = x;
+            }
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_text_index_for_x(
+    window_id: u64,
+    text: *const c_char,
+    font_family: *const c_char,
+    font_size: f32,
+    weight: u16,
+    style: u32,
+    x: f32,
+    out_byte_index: *mut usize,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
+        let idx = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
+            let win = unsafe { &*win_ptr };
+            let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
+            Some(shaped.closest_index_for_x(px(x)))
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::QueryTextIndexForX {
+                window_id,
+                text,
+                font_family,
+                font_size,
+                weight,
+                style,
+                x,
+                reply,
+            }) != 0
+            {
+                return -1;
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let Some(idx) = idx else {
+            return -1;
+        };
+        unsafe {
+            if !out_byte_index.is_null() {
+                *out_byte_index = idx;
+            }
+        }
+        0
+    })
+}
+
+fn clipboard_read_impl(primary: bool) -> *mut c_char {
+    let text = if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+        let app = unsafe { &*app_ptr };
+        let item = if primary {
+            app.read_from_primary()
+        } else {
+            app.read_from_clipboard()
+        };
+        item.and_then(|i| i.text())
+    } else {
+        let (reply, rx) = mpsc::channel();
+        if send_command(AppCommand::ClipboardRead { primary, reply }) != 0 {
+            return ptr::null_mut();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    };
+
+    match text.and_then(|s| CString::new(s).ok()) {
+        Some(cstr) => cstr.into_raw(),
+        None => ptr::null_mut(),
+    }
+}
+
+fn clipboard_write_impl(primary: bool, text: String) -> i32 {
+    if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+        let app = unsafe { &*app_ptr };
+        let item = ClipboardItem::new_string(text);
+        if primary {
+            app.write_to_primary(item);
+        } else {
+            app.write_to_clipboard(item);
+        }
+        return 0;
+    }
+    send_command(AppCommand::ClipboardWrite { primary, text })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_clipboard_read() -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || clipboard_read_impl(false))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_clipboard_write(text: *const c_char) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        clipboard_write_impl(false, text)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_primary_read() -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || clipboard_read_impl(true))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_primary_write(text: *const c_char) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        clipboard_write_impl(true, text)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Headless Testing & Automation Helpers
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_window_dispatch_click(
     window_id: u64,
     x: f32,
@@ -582,6 +1677,52 @@ pub extern "C" fn gpui_window_dispatch_click(
             x,
             y,
             button,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_dispatch_mouse_move(
+    window_id: u64,
+    x: f32,
+    y: f32,
+    button_or_neg1: i32,
+    modifiers: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::DispatchMouseMove {
+            window_id,
+            x,
+            y,
+            button: if button_or_neg1 < 0 {
+                None
+            } else {
+                Some(button_or_neg1 as u32)
+            },
+            modifiers,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_dispatch_scroll(
+    window_id: u64,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    is_lines: bool,
+    modifiers: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::DispatchScroll {
+            window_id,
+            x,
+            y,
+            dx,
+            dy,
+            is_lines,
+            modifiers,
         })
     })
 }
@@ -605,23 +1746,68 @@ pub unsafe extern "C" fn gpui_window_dispatch_key(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_window_dispatch_key_up(
+    window_id: u64,
+    key: *const c_char,
+    modifiers: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let Some(key) = (unsafe { cstr_to_string(key) }) else {
+            set_last_error("gpui_window_dispatch_key_up: key is null or invalid UTF-8");
+            return -1;
+        };
+        send_command(AppCommand::DispatchKeyUp {
+            window_id,
+            key,
+            modifiers,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_window_dispatch_text_input(
+    window_id: u64,
+    view_id: u64,
+    text: *const c_char,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        send_command(AppCommand::DispatchTextInput {
+            window_id,
+            view_id,
+            text,
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Element Tree Builders
 // ---------------------------------------------------------------------------
 
-unsafe fn with_div<F: FnOnce(&mut node::DivNode)>(ptr: *mut GpuiNode, f: F) {
+unsafe fn with_style<F: FnOnce(&mut style::NodeStyle)>(ptr: *mut GpuiNode, f: F) {
     if ptr.is_null() {
         return;
     }
     let node = unsafe { &mut *ptr };
-    if let Some(d) = node.as_div_mut() {
-        f(d);
+    if let Some(s) = node.style_mut() {
+        f(s);
+    }
+}
+
+unsafe fn with_events<F: FnOnce(&mut node::NodeEvents)>(ptr: *mut GpuiNode, f: F) {
+    if ptr.is_null() {
+        return;
+    }
+    let node = unsafe { &mut *ptr };
+    if let Some(ev) = node.events_mut() {
+        f(ev);
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_div(id_or_null: *const c_char) -> *mut GpuiNode {
-    ffi_guard(std::ptr::null_mut(), || {
+    ffi_guard(ptr::null_mut(), || {
         let id = unsafe { cstr_to_string(id_or_null) };
         Box::into_raw(Box::new(GpuiNode::new_div(id)))
     })
@@ -629,9 +1815,349 @@ pub unsafe extern "C" fn gpui_node_div(id_or_null: *const c_char) -> *mut GpuiNo
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_text(utf8_text: *const c_char) -> *mut GpuiNode {
-    ffi_guard(std::ptr::null_mut(), || {
+    ffi_guard(ptr::null_mut(), || {
         let text = unsafe { cstr_to_string(utf8_text) }.unwrap_or_default();
         Box::into_raw(Box::new(GpuiNode::new_text(text)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_styled_text(
+    utf8_text: *const c_char,
+    default_family: *const c_char,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        let text = unsafe { cstr_to_string(utf8_text) }.unwrap_or_default();
+        let fam = unsafe { cstr_to_string(default_family) };
+        Box::into_raw(Box::new(GpuiNode::new_styled_text(
+            text,
+            fam,
+            GpuiRgba { r, g, b, a },
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_styled_text_add_run(
+    node: *mut GpuiNode,
+    byte_len: usize,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    has_bg: bool,
+    bg_r: f32,
+    bg_g: f32,
+    bg_b: f32,
+    bg_a: f32,
+    font_family: *const c_char,
+    font_weight: u16,
+    font_style: u32,
+    has_underline: bool,
+    ul_r: f32,
+    ul_g: f32,
+    ul_b: f32,
+    ul_a: f32,
+    ul_wavy: bool,
+    ul_thickness: f32,
+    has_strikethrough: bool,
+    st_r: f32,
+    st_g: f32,
+    st_b: f32,
+    st_a: f32,
+    st_thickness: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(st) = n.as_styled_text_mut() {
+            st.runs.push(StyledRunSpec {
+                len: byte_len,
+                color: GpuiRgba { r, g, b, a },
+                bg: has_bg.then_some(GpuiRgba {
+                    r: bg_r,
+                    g: bg_g,
+                    b: bg_b,
+                    a: bg_a,
+                }),
+                font_family: unsafe { cstr_to_string(font_family) },
+                font_weight,
+                font_style,
+                underline_color: has_underline.then_some(GpuiRgba {
+                    r: ul_r,
+                    g: ul_g,
+                    b: ul_b,
+                    a: ul_a,
+                }),
+                underline_wavy: ul_wavy,
+                underline_thickness: ul_thickness,
+                strikethrough_color: has_strikethrough.then_some(GpuiRgba {
+                    r: st_r,
+                    g: st_g,
+                    b: st_b,
+                    a: st_a,
+                }),
+                strikethrough_thickness: st_thickness,
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_canvas(id_or_null: *const c_char) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        let id = unsafe { cstr_to_string(id_or_null) };
+        Box::into_raw(Box::new(GpuiNode::new_canvas(id)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_fill_rect(
+    node: *mut GpuiNode,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    has_border: bool,
+    br: f32,
+    bg: f32,
+    bb: f32,
+    ba: f32,
+    border_width: f32,
+    corner_radius: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::FillRect {
+                x,
+                y,
+                w,
+                h,
+                color: GpuiRgba { r, g, b, a },
+                border_color: has_border.then_some(GpuiRgba {
+                    r: br,
+                    g: bg,
+                    b: bb,
+                    a: ba,
+                }),
+                border_width,
+                corner_radius,
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_stroke_line(
+    node: *mut GpuiNode,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    width: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::StrokeLine {
+                x1,
+                y1,
+                x2,
+                y2,
+                color: GpuiRgba { r, g, b, a },
+                width,
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_draw_text(
+    node: *mut GpuiNode,
+    x: f32,
+    y: f32,
+    utf8_text: *const c_char,
+    font_family: *const c_char,
+    font_size: f32,
+    line_height: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::DrawText {
+                x,
+                y,
+                text: unsafe { cstr_to_string(utf8_text) }.unwrap_or_default(),
+                font_family: unsafe { cstr_to_string(font_family) }.unwrap_or_default(),
+                font_size,
+                line_height,
+                color: GpuiRgba { r, g, b, a },
+                runs: Vec::new(),
+            });
+        }
+    });
+}
+
+/// Append a styled run onto the most recently added `DrawText` command on `node`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_draw_text_add_run(
+    node: *mut GpuiNode,
+    byte_len: usize,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    has_bg: bool,
+    bg_r: f32,
+    bg_g: f32,
+    bg_b: f32,
+    bg_a: f32,
+    font_family: *const c_char,
+    font_weight: u16,
+    font_style: u32,
+    has_underline: bool,
+    ul_r: f32,
+    ul_g: f32,
+    ul_b: f32,
+    ul_a: f32,
+    ul_wavy: bool,
+    ul_thickness: f32,
+    has_strikethrough: bool,
+    st_r: f32,
+    st_g: f32,
+    st_b: f32,
+    st_a: f32,
+    st_thickness: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut()
+            && let Some(CanvasCommand::DrawText { runs, .. }) = c.commands.last_mut()
+        {
+            runs.push(StyledRunSpec {
+                len: byte_len,
+                color: GpuiRgba { r, g, b, a },
+                bg: has_bg.then_some(GpuiRgba {
+                    r: bg_r,
+                    g: bg_g,
+                    b: bg_b,
+                    a: bg_a,
+                }),
+                font_family: unsafe { cstr_to_string(font_family) },
+                font_weight,
+                font_style,
+                underline_color: has_underline.then_some(GpuiRgba {
+                    r: ul_r,
+                    g: ul_g,
+                    b: ul_b,
+                    a: ul_a,
+                }),
+                underline_wavy: ul_wavy,
+                underline_thickness: ul_thickness,
+                strikethrough_color: has_strikethrough.then_some(GpuiRgba {
+                    r: st_r,
+                    g: st_g,
+                    b: st_b,
+                    a: st_a,
+                }),
+                strikethrough_thickness: st_thickness,
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_node_child_view(view_id: u64) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        Box::into_raw(Box::new(GpuiNode::new_child_view(view_id, false)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_uniform_list(
+    id: *const c_char,
+    item_count: usize,
+    item_callback_id: u64,
+) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        let id = unsafe { cstr_to_string(id) }.unwrap_or_else(|| "cl-gpui-list".to_owned());
+        Box::into_raw(Box::new(GpuiNode::new_uniform_list(
+            id,
+            item_count,
+            item_callback_id,
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_node_anchored(
+    x: f32,
+    y: f32,
+    anchor: u32,
+    has_deferred: bool,
+    deferred_priority: usize,
+) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        Box::into_raw(Box::new(GpuiNode::new_anchored(
+            x,
+            y,
+            anchor,
+            has_deferred.then_some(deferred_priority),
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_img(
+    source: *const c_char,
+    has_object_fit: bool,
+    object_fit: u32,
+) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        let source = unsafe { cstr_to_string(source) }.unwrap_or_default();
+        Box::into_raw(Box::new(GpuiNode::new_img(
+            source,
+            has_object_fit.then_some(object_fit),
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_svg(path: *const c_char) -> *mut GpuiNode {
+    ffi_guard(ptr::null_mut(), || {
+        let path = unsafe { cstr_to_string(path) }.unwrap_or_default();
+        Box::into_raw(Box::new(GpuiNode::new_svg(path)))
     })
 }
 
@@ -653,27 +2179,26 @@ pub unsafe extern "C" fn gpui_node_child(parent: *mut GpuiNode, child: *mut Gpui
             return;
         }
         let child_node = unsafe { *Box::from_raw(child) };
-        unsafe {
-            with_div(parent, |d| d.children.push(child_node));
-        }
+        let parent_node = unsafe { &mut *parent };
+        parent_node.push_child(child_node);
     });
 }
 
-// Layout & Flex
+// Layout & Flex / Grid
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex(node: *mut GpuiNode, enabled: bool) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.flex = enabled);
+        with_style(node, |s| s.flex = enabled);
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex_direction(node: *mut GpuiNode, dir: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.flex = true;
-            d.style.flex_dir = Some(FlexDir::from_u32(dir));
+        with_style(node, |s| {
+            s.flex = true;
+            s.flex_dir = Some(FlexDir::from_u32(dir));
         });
     });
 }
@@ -681,70 +2206,111 @@ pub unsafe extern "C" fn gpui_node_flex_direction(node: *mut GpuiNode, dir: u32)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex_wrap(node: *mut GpuiNode, wrap: bool) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.flex_wrap = Some(wrap));
+        with_style(node, |s| s.flex_wrap = Some(wrap));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex_grow(node: *mut GpuiNode, grow: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.flex_grow = Some(grow));
+        with_style(node, |s| s.flex_grow = Some(grow));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex_shrink(node: *mut GpuiNode, shrink: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.flex_shrink = Some(shrink));
+        with_style(node, |s| s.flex_shrink = Some(shrink));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex_1(node: *mut GpuiNode) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.flex_1 = true);
+        with_style(node, |s| s.flex_1 = true);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_grid(node: *mut GpuiNode, enabled: bool) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.grid = enabled);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_grid_cols(node: *mut GpuiNode, cols: u16) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| {
+            s.grid = true;
+            s.grid_cols = Some(cols);
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_grid_rows(node: *mut GpuiNode, rows: u16) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| {
+            s.grid = true;
+            s.grid_rows = Some(rows);
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_col_span(node: *mut GpuiNode, span: u16) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.col_span = Some(span));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_row_span(node: *mut GpuiNode, span: u16) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.row_span = Some(span));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_justify_content(node: *mut GpuiNode, justify: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.justify = Some(Justify::from_u32(justify)));
+        with_style(node, |s| s.justify = Some(Justify::from_u32(justify)));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_align_items(node: *mut GpuiNode, align: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.align_items = Some(Align::from_u32(align)));
+        with_style(node, |s| s.align_items = Some(Align::from_u32(align)));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_align_self(node: *mut GpuiNode, align: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.align_self = Some(Align::from_u32(align)));
+        with_style(node, |s| s.align_self = Some(Align::from_u32(align)));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_gap(node: *mut GpuiNode, px: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.gap = Some(px));
+        with_style(node, |s| s.gap = Some(px));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_gap_x(node: *mut GpuiNode, px: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.gap_x = Some(px));
+        with_style(node, |s| s.gap_x = Some(px));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_gap_y(node: *mut GpuiNode, px: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.gap_y = Some(px));
+        with_style(node, |s| s.gap_y = Some(px));
     });
 }
 
@@ -753,42 +2319,42 @@ pub unsafe extern "C" fn gpui_node_gap_y(node: *mut GpuiNode, px: f32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_width(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.width = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.width = Some(GpuiLength { tag, value }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_height(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.height = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.height = Some(GpuiLength { tag, value }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_min_width(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.min_width = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.min_width = Some(GpuiLength { tag, value }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_max_width(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.max_width = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.max_width = Some(GpuiLength { tag, value }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_min_height(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.min_height = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.min_height = Some(GpuiLength { tag, value }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_max_height(node: *mut GpuiNode, tag: u8, value: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.max_height = Some(GpuiLength { tag, value }));
+        with_style(node, |s| s.max_height = Some(GpuiLength { tag, value }));
     });
 }
 
@@ -803,8 +2369,8 @@ pub unsafe extern "C" fn gpui_node_padding(
     left: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.padding = Some(Edges {
+        with_style(node, |s| {
+            s.padding = Some(Edges {
                 top,
                 right,
                 bottom,
@@ -823,8 +2389,8 @@ pub unsafe extern "C" fn gpui_node_margin(
     left: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.margin = Some(Edges {
+        with_style(node, |s| {
+            s.margin = Some(Edges {
                 top,
                 right,
                 bottom,
@@ -834,12 +2400,12 @@ pub unsafe extern "C" fn gpui_node_margin(
     });
 }
 
-// Positioning
+// Positioning & Layering
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_position(node: *mut GpuiNode, pos: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.position = Some(PositionKind::from_u32(pos)));
+        with_style(node, |s| s.position = Some(PositionKind::from_u32(pos)));
     });
 }
 
@@ -856,8 +2422,8 @@ pub unsafe extern "C" fn gpui_node_inset(
     left: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.inset = Some(Inset {
+        with_style(node, |s| {
+            s.inset = Some(Inset {
                 top: has_top.then_some(top),
                 right: has_right.then_some(right),
                 bottom: has_bottom.then_some(bottom),
@@ -867,19 +2433,33 @@ pub unsafe extern "C" fn gpui_node_inset(
     });
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_z_index(node: *mut GpuiNode, priority: usize) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.z_index = Some(priority));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_tab_index(node: *mut GpuiNode, index: isize) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.tab_index = Some(index));
+    });
+}
+
 // Appearance
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_bg(node: *mut GpuiNode, r: f32, g: f32, b: f32, a: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.bg = Some(GpuiRgba { r, g, b, a }));
+        with_style(node, |s| s.bg = Some(GpuiRgba { r, g, b, a }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_text_color(node: *mut GpuiNode, r: f32, g: f32, b: f32, a: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.text_color = Some(GpuiRgba { r, g, b, a }));
+        with_style(node, |s| s.text_color = Some(GpuiRgba { r, g, b, a }));
     });
 }
 
@@ -892,8 +2472,8 @@ pub unsafe extern "C" fn gpui_node_border_width(
     left: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.border_width = Some(Edges {
+        with_style(node, |s| {
+            s.border_width = Some(Edges {
                 top,
                 right,
                 bottom,
@@ -912,14 +2492,14 @@ pub unsafe extern "C" fn gpui_node_border_color(
     a: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.border_color = Some(GpuiRgba { r, g, b, a }));
+        with_style(node, |s| s.border_color = Some(GpuiRgba { r, g, b, a }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_border_dashed(node: *mut GpuiNode, dashed: bool) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.border_dashed = dashed);
+        with_style(node, |s| s.border_dashed = dashed);
     });
 }
 
@@ -932,28 +2512,28 @@ pub unsafe extern "C" fn gpui_node_rounded(
     bl: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.rounded = Some(Corners { tl, tr, br, bl }));
+        with_style(node, |s| s.rounded = Some(Corners { tl, tr, br, bl }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_opacity(node: *mut GpuiNode, opacity: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.opacity = Some(opacity));
+        with_style(node, |s| s.opacity = Some(opacity));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_shadow(node: *mut GpuiNode, shadow: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.shadow = Some(ShadowKind::from_u32(shadow)));
+        with_style(node, |s| s.shadow = Some(ShadowKind::from_u32(shadow)));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_cursor(node: *mut GpuiNode, cursor: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.cursor = Some(cursor_from_u32(cursor)));
+        with_style(node, |s| s.cursor = Some(cursor_from_u32(cursor)));
     });
 }
 
@@ -964,9 +2544,9 @@ pub unsafe extern "C" fn gpui_node_overflow(
     overflow_y: u32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.overflow_x = Some(OverflowKind::from_u32(overflow_x));
-            d.style.overflow_y = Some(OverflowKind::from_u32(overflow_y));
+        with_style(node, |s| {
+            s.overflow_x = Some(OverflowKind::from_u32(overflow_x));
+            s.overflow_y = Some(OverflowKind::from_u32(overflow_y));
         });
     });
 }
@@ -976,14 +2556,14 @@ pub unsafe extern "C" fn gpui_node_overflow(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_text_size(node: *mut GpuiNode, px: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.text_size = Some(px));
+        with_style(node, |s| s.text_size = Some(px));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_font_weight(node: *mut GpuiNode, weight: u16) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.font_weight = Some(font_weight_from_u16(weight)));
+        with_style(node, |s| s.font_weight = Some(font_weight_from_u16(weight)));
     });
 }
 
@@ -991,7 +2571,7 @@ pub unsafe extern "C" fn gpui_node_font_weight(node: *mut GpuiNode, weight: u16)
 pub unsafe extern "C" fn gpui_node_font_family(node: *mut GpuiNode, family: *const c_char) {
     ffi_guard((), || unsafe {
         if let Some(fam) = cstr_to_string(family) {
-            with_div(node, |d| d.style.font_family = Some(fam));
+            with_style(node, |s| s.font_family = Some(fam));
         }
     });
 }
@@ -999,14 +2579,28 @@ pub unsafe extern "C" fn gpui_node_font_family(node: *mut GpuiNode, family: *con
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_text_align(node: *mut GpuiNode, align: u32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.text_align = Some(text_align_from_u32(align)));
+        with_style(node, |s| s.text_align = Some(text_align_from_u32(align)));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_line_height(node: *mut GpuiNode, px: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.line_height = Some(px));
+        with_style(node, |s| s.line_height = Some(px));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_truncate(node: *mut GpuiNode, enabled: bool) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.truncate = enabled);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_whitespace_nowrap(node: *mut GpuiNode, enabled: bool) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| s.whitespace_nowrap = enabled);
     });
 }
 
@@ -1015,7 +2609,7 @@ pub unsafe extern "C" fn gpui_node_line_height(node: *mut GpuiNode, px: f32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_hover_bg(node: *mut GpuiNode, r: f32, g: f32, b: f32, a: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.hover.bg = Some(GpuiRgba { r, g, b, a }));
+        with_style(node, |s| s.hover.bg = Some(GpuiRgba { r, g, b, a }));
     });
 }
 
@@ -1028,8 +2622,8 @@ pub unsafe extern "C" fn gpui_node_hover_text_color(
     a: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.hover.text_color = Some(GpuiRgba { r, g, b, a })
+        with_style(node, |s| {
+            s.hover.text_color = Some(GpuiRgba { r, g, b, a })
         });
     });
 }
@@ -1043,8 +2637,8 @@ pub unsafe extern "C" fn gpui_node_hover_border_color(
     a: f32,
 ) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| {
-            d.style.hover.border_color = Some(GpuiRgba { r, g, b, a })
+        with_style(node, |s| {
+            s.hover.border_color = Some(GpuiRgba { r, g, b, a })
         });
     });
 }
@@ -1052,14 +2646,14 @@ pub unsafe extern "C" fn gpui_node_hover_border_color(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_active_bg(node: *mut GpuiNode, r: f32, g: f32, b: f32, a: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.active.bg = Some(GpuiRgba { r, g, b, a }));
+        with_style(node, |s| s.active.bg = Some(GpuiRgba { r, g, b, a }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_active_opacity(node: *mut GpuiNode, opacity: f32) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.style.active.opacity = Some(opacity));
+        with_style(node, |s| s.active.opacity = Some(opacity));
     });
 }
 
@@ -1068,42 +2662,77 @@ pub unsafe extern "C" fn gpui_node_active_opacity(node: *mut GpuiNode, opacity: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_click(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_click = Some(callback_id));
+        with_events(node, |e| e.on_click = Some(callback_id));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_mouse_down(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_mouse_down = Some(callback_id));
+        with_events(node, |e| e.on_mouse_down = Some(callback_id));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_mouse_up(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_mouse_up = Some(callback_id));
+        with_events(node, |e| e.on_mouse_up = Some(callback_id));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_mouse_move(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_mouse_move = Some(callback_id));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_hover(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_hover = Some(callback_id));
+        with_events(node, |e| e.on_hover = Some(callback_id));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_key_down(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_key_down = Some(callback_id));
+        with_events(node, |e| e.on_key_down = Some(callback_id));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_capture_key_down(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.capture_key_down = Some(callback_id));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_key_up(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_key_up = Some(callback_id));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_modifiers_changed(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_modifiers_changed = Some(callback_id));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_on_scroll(node: *mut GpuiNode, callback_id: u64) {
     ffi_guard((), || unsafe {
-        with_div(node, |d| d.events.on_scroll = Some(callback_id));
+        with_events(node, |e| e.on_scroll = Some(callback_id));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_bounds(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_bounds = Some(callback_id));
     });
 }
 
@@ -1129,8 +2758,63 @@ mod tests {
             gpui_node_gap(root, 12.0);
             gpui_node_bg(root, 0.2, 0.3, 0.4, 1.0);
             gpui_node_width(root, 1, 500.0);
-            let child = gpui_node_text(c"hello".as_ptr());
-            gpui_node_child(root, child);
+
+            let st = gpui_node_styled_text(c"hello world".as_ptr(), ptr::null(), 1.0, 1.0, 1.0, 1.0);
+            gpui_styled_text_add_run(
+                st,
+                5,
+                1.0,
+                0.5,
+                0.2,
+                1.0,
+                false,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                ptr::null(),
+                700,
+                1,
+                true,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                true,
+                1.5,
+                false,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            gpui_node_child(root, st);
+
+            let cv = gpui_node_canvas(c"cv".as_ptr());
+            gpui_canvas_fill_rect(
+                cv, 0.0, 0.0, 100.0, 50.0, 0.1, 0.2, 0.3, 1.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0,
+            );
+            gpui_canvas_stroke_line(cv, 0.0, 0.0, 100.0, 50.0, 1.0, 1.0, 1.0, 1.0, 2.0);
+            gpui_canvas_draw_text(
+                cv,
+                4.0,
+                4.0,
+                c"canvas text".as_ptr(),
+                ptr::null(),
+                14.0,
+                20.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            );
+            gpui_node_child(root, cv);
+
+            let anch = gpui_node_anchored(10.0, 20.0, 0, true, 5);
+            gpui_node_child(anch, gpui_node_text(c"popup".as_ptr()));
+            gpui_node_child(root, anch);
+
             gpui_node_free(root);
         }
     }
