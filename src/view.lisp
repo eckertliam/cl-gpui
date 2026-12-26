@@ -92,6 +92,43 @@ as a child inside another view's element tree."))
   (declare (ignore text range-start range-end))
   nil)
 
+(defgeneric selected-text-range (view)
+  (:documentation "Return (values start end reversed-p) in UTF-16 code units for VIEW's active
+selection, or NIL to use GPUI's default 0..0 selection."))
+
+(defmethod selected-text-range ((view view))
+  nil)
+
+(defgeneric marked-text-range (view)
+  (:documentation "Return (values start end) in UTF-16 code units for VIEW's currently marked
+IME composition range, or NIL to use cl-gpui's tracked marked text."))
+
+(defmethod marked-text-range ((view view))
+  nil)
+
+(defgeneric text-for-range (view start end)
+  (:documentation "Return (values string adjusted-start adjusted-end) for UTF-16 range [START, END)
+in VIEW, or NIL to use cl-gpui's default."))
+
+(defmethod text-for-range ((view view) start end)
+  (declare (ignore start end))
+  nil)
+
+(defgeneric bounds-for-range (view start end element-x element-y element-w element-h)
+  (:documentation "Return (values x y width height) in window coordinates for UTF-16 range
+[START, END) inside VIEW, or NIL to fall back to SET-IME-CURSOR-BOUNDS / element bounds."))
+
+(defmethod bounds-for-range ((view view) start end element-x element-y element-w element-h)
+  (declare (ignore start end element-x element-y element-w element-h))
+  nil)
+
+(defgeneric character-index-for-point (view x y)
+  (:documentation "Return the UTF-16 character index at window point (X, Y) in VIEW, or NIL."))
+
+(defmethod character-index-for-point ((view view) x y)
+  (declare (ignore x y))
+  nil)
+
 (defgeneric on-appearance-change (view appearance)
   (:documentation "Called on a window's root VIEW when the OS light/dark APPEARANCE changes."))
 

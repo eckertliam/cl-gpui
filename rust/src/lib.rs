@@ -23,20 +23,21 @@ use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{
-    Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, KeyDownEvent,
-    KeyUpEvent, Keystroke, Menu, MenuItem, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, PlatformInput, PromptLevel, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, TaskExt, TitlebarOptions, TouchPhase, UniformListScrollHandle, WeakEntity,
-    Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardEntry, ClipboardItem,
+    EntityInputHandler, Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Menu, MenuItem,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PlatformInput, PromptLevel,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, TaskExt, TitlebarOptions, TouchPhase,
+    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point,
+    px, size,
 };
 
-use crate::canvas::CanvasCommand;
+use crate::canvas::{CanvasCommand, PathOp};
 use crate::events::{
     CallbackTable, GpuiDialogCallback, GpuiDispatchCallback, GpuiEventCallback,
-    GpuiListItemCallback, GpuiListRangeBeginCallback, GpuiReadyCallback, GpuiRenderCallback,
-    GpuiTimerCallback, GpuiViewDropCallback, GpuiWindowCloseCallback, appearance_to_u32,
-    bits_to_modifiers, callbacks, invoke_dialog_callback, set_callbacks, set_extra_callbacks,
-    u32_to_mouse_button,
+    GpuiImeQueryCallback, GpuiListItemCallback, GpuiListRangeBeginCallback, GpuiReadyCallback,
+    GpuiRenderCallback, GpuiTimerCallback, GpuiViewDropCallback, GpuiWindowCloseCallback,
+    appearance_to_u32, bits_to_modifiers, callbacks, invoke_dialog_callback, set_callbacks,
+    set_extra_callbacks, set_ime_query_callback, u32_to_mouse_button,
 };
 use crate::node::GpuiNode;
 use crate::style::{
@@ -48,7 +49,7 @@ use crate::text::{StyledRunSpec, shape_plain_line};
 use crate::view::LispView;
 
 /// Monotonically incremented whenever the C ABI changes incompatibly.
-pub const GPUI_FFI_ABI_VERSION: u32 = 2;
+pub const GPUI_FFI_ABI_VERSION: u32 = 3;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -378,6 +379,20 @@ enum AppCommand {
         primary: bool,
         text: String,
     },
+    ClipboardWriteWithMetadata {
+        text: String,
+        metadata: String,
+    },
+    ClipboardReadMetadata {
+        reply: mpsc::Sender<Option<String>>,
+    },
+    ClipboardWriteImage {
+        format: u32,
+        bytes: Vec<u8>,
+    },
+    ClipboardReadImage {
+        reply: mpsc::Sender<Option<(u32, Vec<u8>)>>,
+    },
     // Headless testing & automation
     DispatchClick {
         window_id: u64,
@@ -415,6 +430,11 @@ enum AppCommand {
         window_id: u64,
         view_id: u64,
         text: String,
+    },
+    ProbeImeQueries {
+        window_id: u64,
+        view_id: u64,
+        reply: mpsc::Sender<Option<String>>,
     },
     Quit,
 }
@@ -1105,6 +1125,41 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             });
             false
         }
+        AppCommand::ClipboardWriteWithMetadata { text, metadata } => {
+            cx.update(|app| {
+                app.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, metadata));
+            });
+            false
+        }
+        AppCommand::ClipboardReadMetadata { reply } => {
+            let res = cx.update(|app| {
+                app.read_from_clipboard()
+                    .and_then(|item| item.metadata().cloned())
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::ClipboardWriteImage { format, bytes } => {
+            cx.update(|app| {
+                let img = Image::from_bytes(image_format_from_u32(format), bytes);
+                app.write_to_clipboard(ClipboardItem::new_image(&img));
+            });
+            false
+        }
+        AppCommand::ClipboardReadImage { reply } => {
+            let res = cx.update(|app| {
+                app.read_from_clipboard().and_then(|item| {
+                    item.into_entries().find_map(|entry| match entry {
+                        ClipboardEntry::Image(img) => {
+                            Some((image_format_to_u32(img.format), img.bytes))
+                        }
+                        _ => None,
+                    })
+                })
+            });
+            let _ = reply.send(res);
+            false
+        }
         AppCommand::DispatchClick {
             window_id,
             x,
@@ -1269,6 +1324,49 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             }
             false
         }
+        AppCommand::ProbeImeQueries {
+            window_id,
+            view_id,
+            reply,
+        } => {
+            let handle = lookup_window_handle(window_id);
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            let summary = match (handle, weak) {
+                (Some(handle), Some(weak)) => handle
+                    .update(cx, |_, window, cx| {
+                        weak.upgrade().map(|entity| {
+                            entity.update(cx, |view, cx| {
+                                let sel = view.selected_text_range(false, window, cx);
+                                let marked = view.marked_text_range(window, cx);
+                                let mut adj = None;
+                                let txt = view.text_for_range(0..5, &mut adj, window, cx);
+                                let elem_b =
+                                    Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(20.0)));
+                                let b = view.bounds_for_range(0..2, elem_b, window, cx);
+                                let ci = view.character_index_for_point(
+                                    point(px(42.0), px(12.0)),
+                                    window,
+                                    cx,
+                                );
+                                format!(
+                                    "sel={:?}|marked={:?}|txt={:?}|adj={:?}|bx={:?}|ci={:?}",
+                                    sel.map(|s| (s.range.start, s.range.end, s.reversed)),
+                                    marked.map(|r| (r.start, r.end)),
+                                    txt,
+                                    adj.map(|r| (r.start, r.end)),
+                                    b.map(|r| (f32::from(r.origin.x), f32::from(r.origin.y))),
+                                    ci
+                                )
+                            })
+                        })
+                    })
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            let _ = reply.send(summary);
+            false
+        }
         AppCommand::Quit => {
             RUNTIME_REGISTRY.with(|reg| {
                 let mut reg = reg.borrow_mut();
@@ -1286,6 +1384,33 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             cx.update(|app| app.quit());
             true
         }
+    }
+}
+
+fn image_format_from_u32(v: u32) -> ImageFormat {
+    match v {
+        1 => ImageFormat::Jpeg,
+        2 => ImageFormat::Webp,
+        3 => ImageFormat::Gif,
+        4 => ImageFormat::Svg,
+        5 => ImageFormat::Bmp,
+        6 => ImageFormat::Tiff,
+        7 => ImageFormat::Ico,
+        _ => ImageFormat::Png,
+    }
+}
+
+fn image_format_to_u32(fmt: ImageFormat) -> u32 {
+    match fmt {
+        ImageFormat::Png => 0,
+        ImageFormat::Jpeg => 1,
+        ImageFormat::Webp => 2,
+        ImageFormat::Gif => 3,
+        ImageFormat::Svg => 4,
+        ImageFormat::Bmp => 5,
+        ImageFormat::Tiff => 6,
+        ImageFormat::Ico => 7,
+        _ => 0,
     }
 }
 
@@ -1312,11 +1437,36 @@ pub extern "C" fn gpui_last_error() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_alloc_string(s: *const c_char) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(rust_str) = (unsafe { cstr_to_string(s) }) else {
+            return ptr::null_mut();
+        };
+        match CString::new(rust_str) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_string_free(s: *mut c_char) {
     ffi_guard((), || {
         if !s.is_null() {
             unsafe {
                 drop(CString::from_raw(s));
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_bytes_free(data: *mut u8, len: usize) {
+    ffi_guard((), || {
+        if !data.is_null() && len > 0 {
+            unsafe {
+                let slice = ptr::slice_from_raw_parts_mut(data, len);
+                drop(Box::from_raw(slice));
             }
         }
     });
@@ -1342,6 +1492,7 @@ pub extern "C" fn gpui_set_callbacks(
             list_range_begin: existing.list_range_begin,
             timer: existing.timer,
             dialog: existing.dialog,
+            ime_query: existing.ime_query,
         });
         0
     })
@@ -1356,6 +1507,14 @@ pub extern "C" fn gpui_set_extra_callbacks(
 ) -> i32 {
     ffi_guard(-1, || {
         set_extra_callbacks(list_item_cb, list_range_begin_cb, timer_cb, dialog_cb);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_set_ime_query_callback(ime_query_cb: Option<GpuiImeQueryCallback>) -> i32 {
+    ffi_guard(-1, || {
+        set_ime_query_callback(ime_query_cb);
         0
     })
 }
@@ -2187,6 +2346,115 @@ pub unsafe extern "C" fn gpui_primary_write(text: *const c_char) -> i32 {
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_clipboard_write_with_metadata(
+    text: *const c_char,
+    metadata: *const c_char,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        let metadata = unsafe { cstr_to_string(metadata) }.unwrap_or_default();
+        if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+            let app = unsafe { &*app_ptr };
+            app.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, metadata));
+            return 0;
+        }
+        send_command(AppCommand::ClipboardWriteWithMetadata { text, metadata })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_clipboard_read_metadata() -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let meta = if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+            let app = unsafe { &*app_ptr };
+            app.read_from_clipboard()
+                .and_then(|item| item.metadata().cloned())
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::ClipboardReadMetadata { reply }) != 0 {
+                return ptr::null_mut();
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+        match meta.and_then(|s| CString::new(s).ok()) {
+            Some(cstr) => cstr.into_raw(),
+            None => ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_clipboard_write_image(
+    format: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    ffi_guard(-1, || {
+        if data.is_null() || len == 0 {
+            set_last_error("gpui_clipboard_write_image: empty image buffer");
+            return -1;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+            let app = unsafe { &*app_ptr };
+            let img = Image::from_bytes(image_format_from_u32(format), bytes);
+            app.write_to_clipboard(ClipboardItem::new_image(&img));
+            return 0;
+        }
+        send_command(AppCommand::ClipboardWriteImage { format, bytes })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_clipboard_read_image(
+    out_format: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    ffi_guard(ptr::null_mut(), || {
+        if !out_len.is_null() {
+            unsafe {
+                *out_len = 0;
+            }
+        }
+        let result = if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+            let app = unsafe { &*app_ptr };
+            app.read_from_clipboard().and_then(|item| {
+                item.into_entries().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) => Some((image_format_to_u32(img.format), img.bytes)),
+                    _ => None,
+                })
+            })
+        } else {
+            let (reply, rx) = mpsc::channel();
+            if send_command(AppCommand::ClipboardReadImage { reply }) != 0 {
+                return ptr::null_mut();
+            }
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+        let Some((fmt, bytes)) = result else {
+            return ptr::null_mut();
+        };
+        if bytes.is_empty() {
+            return ptr::null_mut();
+        }
+        let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut u8;
+        if !out_format.is_null() {
+            unsafe {
+                *out_format = fmt;
+            }
+        }
+        if !out_len.is_null() {
+            unsafe {
+                *out_len = len;
+            }
+        }
+        raw
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Headless Testing & Automation Helpers
 // ---------------------------------------------------------------------------
@@ -2305,6 +2573,30 @@ pub unsafe extern "C" fn gpui_window_dispatch_text_input(
             view_id,
             text,
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_probe_ime_queries(window_id: u64, view_id: u64) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let (reply, rx) = mpsc::channel();
+        if send_command(AppCommand::ProbeImeQueries {
+            window_id,
+            view_id,
+            reply,
+        }) != 0
+        {
+            return ptr::null_mut();
+        }
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .ok()
+            .flatten()
+            .and_then(|s| CString::new(s).ok())
+        {
+            Some(cstr) => cstr.into_raw(),
+            None => ptr::null_mut(),
+        }
     })
 }
 
@@ -2515,6 +2807,129 @@ pub unsafe extern "C" fn gpui_canvas_stroke_line(
                 color: GpuiRgba { r, g, b, a },
                 width,
             });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_begin_path(
+    node: *mut GpuiNode,
+    fill: bool,
+    stroke_width: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::DrawPath {
+                fill,
+                stroke_width,
+                color: GpuiRgba { r, g, b, a },
+                ops: Vec::new(),
+            });
+        }
+    });
+}
+
+fn push_canvas_path_op(node: *mut GpuiNode, op: PathOp) {
+    if node.is_null() {
+        return;
+    }
+    let n = unsafe { &mut *node };
+    if let Some(c) = n.as_canvas_mut()
+        && let Some(CanvasCommand::DrawPath { ops, .. }) = c.commands.last_mut()
+    {
+        ops.push(op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_path_move_to(node: *mut GpuiNode, x: f32, y: f32) {
+    ffi_guard((), || push_canvas_path_op(node, PathOp::MoveTo(x, y)));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_path_line_to(node: *mut GpuiNode, x: f32, y: f32) {
+    ffi_guard((), || push_canvas_path_op(node, PathOp::LineTo(x, y)));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_path_quad_to(
+    node: *mut GpuiNode,
+    cx: f32,
+    cy: f32,
+    x: f32,
+    y: f32,
+) {
+    ffi_guard((), || {
+        push_canvas_path_op(node, PathOp::QuadTo { cx, cy, x, y })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_path_cubic_to(
+    node: *mut GpuiNode,
+    c1x: f32,
+    c1y: f32,
+    c2x: f32,
+    c2y: f32,
+    x: f32,
+    y: f32,
+) {
+    ffi_guard((), || {
+        push_canvas_path_op(
+            node,
+            PathOp::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            },
+        )
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_path_close(node: *mut GpuiNode) {
+    ffi_guard((), || push_canvas_path_op(node, PathOp::Close));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_push_clip(
+    node: *mut GpuiNode,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::PushClip { x, y, w, h });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_canvas_pop_clip(node: *mut GpuiNode) {
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let n = unsafe { &mut *node };
+        if let Some(c) = n.as_canvas_mut() {
+            c.commands.push(CanvasCommand::PopClip);
         }
     });
 }
@@ -3305,6 +3720,25 @@ pub unsafe extern "C" fn gpui_node_on_file_drop(node: *mut GpuiNode, callback_id
     });
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_drag(
+    node: *mut GpuiNode,
+    payload_id: u64,
+    label: *const c_char,
+) {
+    ffi_guard((), || unsafe {
+        let label_str = cstr_to_string(label).unwrap_or_default();
+        with_events(node, |e| e.drag_payload = Some((payload_id, label_str)));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_drop(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_drop = Some(callback_id));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3343,6 +3777,8 @@ mod tests {
                 root, 90.0, 0.1, 0.2, 0.3, 1.0, 0.0, 0.4, 0.5, 0.6, 1.0, 1.0,
             );
             gpui_node_on_file_drop(root, 99);
+            gpui_node_on_drag(root, 77, c"Card".as_ptr());
+            gpui_node_on_drop(root, 88);
             gpui_node_width(root, 1, 500.0);
 
             let st = gpui_node_styled_text(c"hello world".as_ptr(), ptr::null(), 1.0, 1.0, 1.0, 1.0);
@@ -3353,10 +3789,18 @@ mod tests {
             gpui_node_child(root, st);
 
             let cv = gpui_node_canvas(c"cv".as_ptr());
+            gpui_canvas_push_clip(cv, 0.0, 0.0, 200.0, 100.0);
             gpui_canvas_fill_rect(
                 cv, 0.0, 0.0, 100.0, 50.0, 0.1, 0.2, 0.3, 1.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0,
             );
             gpui_canvas_stroke_line(cv, 0.0, 0.0, 100.0, 50.0, 1.0, 1.0, 1.0, 1.0, 2.0);
+            gpui_canvas_begin_path(cv, true, 0.0, 0.4, 0.6, 1.0, 1.0);
+            gpui_canvas_path_move_to(cv, 10.0, 10.0);
+            gpui_canvas_path_line_to(cv, 50.0, 10.0);
+            gpui_canvas_path_quad_to(cv, 70.0, 30.0, 50.0, 50.0);
+            gpui_canvas_path_cubic_to(cv, 40.0, 60.0, 20.0, 60.0, 10.0, 50.0);
+            gpui_canvas_path_close(cv);
+            gpui_canvas_pop_clip(cv);
             gpui_canvas_draw_text(
                 cv,
                 4.0,

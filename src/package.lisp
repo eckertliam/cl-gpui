@@ -25,6 +25,12 @@
    #:+event-text-mark+
    #:+event-appearance-changed+
    #:+event-file-drop+
+   #:+event-drop+
+   #:+ime-query-selected-range+
+   #:+ime-query-marked-range+
+   #:+ime-query-text-for-range+
+   #:+ime-query-bounds-for-range+
+   #:+ime-query-char-index-for-point+
    #:+mod-shift+
    #:+mod-control+
    #:+mod-alt+
@@ -34,14 +40,18 @@
    #:+action-prevent-default+
    ;; Foreign structs
    #:gpui-event-t
+   #:gpui-ime-query-result-t
    #:gpui-window-options-t
    ;; Diagnostics & runtime
    #:%gpui-version
    #:%gpui-abi-version
    #:%gpui-last-error
+   #:%gpui-alloc-string
    #:%gpui-string-free
+   #:%gpui-bytes-free
    #:%gpui-set-callbacks
    #:%gpui-set-extra-callbacks
+   #:%gpui-set-ime-query-callback
    #:%gpui-app-run
    #:%gpui-app-quit
    ;; Fonts, menus & native dialogs
@@ -87,6 +97,10 @@
    ;; Clipboard
    #:%gpui-clipboard-read
    #:%gpui-clipboard-write
+   #:%gpui-clipboard-write-with-metadata
+   #:%gpui-clipboard-read-metadata
+   #:%gpui-clipboard-write-image
+   #:%gpui-clipboard-read-image
    #:%gpui-primary-read
    #:%gpui-primary-write
    ;; Headless test dispatchers
@@ -96,6 +110,7 @@
    #:%gpui-window-dispatch-key
    #:%gpui-window-dispatch-key-up
    #:%gpui-window-dispatch-text-input
+   #:%gpui-window-probe-ime-queries
    ;; Element constructors
    #:%gpui-node-div
    #:%gpui-node-text
@@ -104,6 +119,14 @@
    #:%gpui-node-canvas
    #:%gpui-canvas-fill-rect
    #:%gpui-canvas-stroke-line
+   #:%gpui-canvas-begin-path
+   #:%gpui-canvas-path-move-to
+   #:%gpui-canvas-path-line-to
+   #:%gpui-canvas-path-quad-to
+   #:%gpui-canvas-path-cubic-to
+   #:%gpui-canvas-path-close
+   #:%gpui-canvas-push-clip
+   #:%gpui-canvas-pop-clip
    #:%gpui-canvas-draw-text
    #:%gpui-canvas-draw-text-add-run
    #:%gpui-node-child-view
@@ -177,7 +200,9 @@
    #:%gpui-node-on-modifiers-changed
    #:%gpui-node-on-scroll
    #:%gpui-node-on-bounds
-   #:%gpui-node-on-file-drop))
+   #:%gpui-node-on-file-drop
+   #:%gpui-node-on-drag
+   #:%gpui-node-on-drop))
 
 (defpackage #:cl-gpui
   (:nicknames #:gpui)
@@ -225,6 +250,9 @@
    ;; Clipboard & primary selection
    #:clipboard-read
    #:clipboard-write
+   #:clipboard-read-metadata
+   #:clipboard-write-image
+   #:clipboard-read-image
    #:primary-selection-read
    #:primary-selection-write
 
@@ -268,6 +296,15 @@
    #:fill-rect
    #:stroke-line
    #:draw-text
+   #:move-to
+   #:line-to
+   #:quad-to
+   #:cubic-to
+   #:close-path
+   #:fill-path
+   #:stroke-path
+   #:make-clip-rect
+   #:clip-rect
    #:canvas-node
    #:make-canvas
    #:canvas
@@ -299,6 +336,7 @@
    #:event-key-char
    #:event-text
    #:event-paths
+   #:event-drag-value
    #:shift-p
    #:control-p
    #:alt-p
@@ -349,6 +387,11 @@
    #:on-blur
    #:on-text-input
    #:on-text-mark
+   #:selected-text-range
+   #:marked-text-range
+   #:text-for-range
+   #:bounds-for-range
+   #:character-index-for-point
    #:on-appearance-change
    #:on-window-resize
    #:enable-text-input

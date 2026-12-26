@@ -46,7 +46,34 @@
   (key nil :type (or null string))
   (key-char nil :type (or null string))
   (text nil :type (or null string))
-  (paths nil :type list))
+  (paths nil :type list)
+  (drag-value nil))
+
+(defvar *drag-lock* (bt:make-lock "cl-gpui-drag-payloads"))
+(defvar *drag-payloads* (make-hash-table :test 'eql))
+(defvar *next-drag-payload-id* 0)
+
+(defun %register-drag-payload (value)
+  (bt:with-lock-held (*drag-lock*)
+    (let ((id (incf *next-drag-payload-id*)))
+      ;; Keep drag payload table bounded for long-running sessions.
+      (when (> (hash-table-count *drag-payloads*) 512)
+        (let ((cutoff (- id 256)))
+          (maphash (lambda (k v)
+                     (declare (ignore v))
+                     (when (< k cutoff)
+                       (remhash k *drag-payloads*)))
+                   *drag-payloads*)))
+      (setf (gethash id *drag-payloads*) value)
+      id)))
+
+(defun %lookup-drag-payload (id)
+  (bt:with-lock-held (*drag-lock*)
+    (gethash id *drag-payloads*)))
+
+(defun %clear-drag-payloads ()
+  (bt:with-lock-held (*drag-lock*)
+    (clrhash *drag-payloads*)))
 
 (defun shift-p (ev) (not (null (member :shift (event-modifiers ev)))))
 (defun control-p (ev) (not (null (member :control (event-modifiers ev)))))
@@ -84,6 +111,7 @@
     (#.cl-gpui.ffi:+event-text-mark+ :text-mark)
     (#.cl-gpui.ffi:+event-appearance-changed+ :appearance-changed)
     (#.cl-gpui.ffi:+event-file-drop+ :file-drop)
+    (#.cl-gpui.ffi:+event-drop+ :drop)
     (otherwise :unknown)))
 
 (defun %decode-button (code)
@@ -184,7 +212,9 @@
                    (cffi:foreign-string-to-lisp cl-gpui.ffi::key-char :encoding :utf-8))
        :text text
        :paths (when (eq kind :file-drop)
-                (%split-nonempty-lines text))))))
+                (%split-nonempty-lines text))
+       :drag-value (when (and (eq kind :drop) (not (minusp cl-gpui.ffi::range-start)))
+                     (%lookup-drag-payload cl-gpui.ffi::range-start))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pure-Lisp Element Tree Representation
@@ -360,7 +390,8 @@ subtree caching so unchanged sibling views are skipped during parent redraws."
         (m nil) (mx nil) (my nil) (mt nil) (mr nil) (mb nil) (ml nil)
         (bw nil) (bt nil) (br nil) (bb nil) (bl nil)
         (top nil) (right nil) (bottom nil) (left nil)
-        (overflow-x nil) (overflow-y nil))
+        (overflow-x nil) (overflow-y nil)
+        (drag-value-p nil) (drag-value nil) (drag-label nil))
     (loop for (key val) on props by #'cddr
           when val do
             (case key
@@ -506,7 +537,7 @@ subtree caching so unchanged sibling views are skipped during parent redraws."
               (:active-bg (%apply-color-fn #'cl-gpui.ffi:%gpui-node-active-bg ptr val))
               (:active-opacity (cl-gpui.ffi:%gpui-node-active-opacity ptr (%float val)))
 
-              ;; Event handlers
+              ;; Event handlers & Drag-and-Drop
               (:on-click
                (cl-gpui.ffi:%gpui-node-on-click ptr (funcall register-callback val)))
               (:on-mouse-down
@@ -531,9 +562,18 @@ subtree caching so unchanged sibling views are skipped during parent redraws."
                (cl-gpui.ffi:%gpui-node-on-bounds ptr (funcall register-callback val)))
               (:on-file-drop
                (cl-gpui.ffi:%gpui-node-on-file-drop ptr (funcall register-callback val)))
+              (:drag-value
+               (setf drag-value-p t drag-value val))
+              (:drag-label
+               (setf drag-label (princ-to-string val)))
+              (:on-drop
+               (cl-gpui.ffi:%gpui-node-on-drop ptr (funcall register-callback val)))
               (otherwise
                (error 'gpui-error :message (format nil "Unknown element property: ~S" key)))))
 
+    (when drag-value-p
+      (let ((pid (%register-drag-payload drag-value)))
+        (cl-gpui.ffi:%gpui-node-on-drag ptr pid (or drag-label (princ-to-string drag-value)))))
     (multiple-value-bind (et er eb el) (%resolve-edges p px py pt pr pb pl)
       (when et (cl-gpui.ffi:%gpui-node-padding ptr et er eb el)))
     (multiple-value-bind (et er eb el) (%resolve-edges m mx my mt mr mb ml)

@@ -4,18 +4,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AppContext, ElementId, Entity, ExternalPaths, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    AnyElement, App, AppContext, Context, ElementId, Entity, ExternalPaths, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, StyledText,
     UniformListScrollHandle, Window, anchored, deferred, div, img, linear_color_stop,
-    linear_gradient, point, px, svg, uniform_list,
+    linear_gradient, point, px, rgba, svg, uniform_list,
 };
 
 use crate::canvas::{CanvasNode, lower_canvas_inner};
 use crate::events::{
-    callbacks, dispatch_bounds_changed, dispatch_click, dispatch_file_drop, dispatch_hover,
-    dispatch_key_down, dispatch_key_up, dispatch_modifiers_changed, dispatch_mouse_down,
-    dispatch_mouse_move, dispatch_mouse_up, dispatch_scroll,
+    callbacks, dispatch_bounds_changed, dispatch_click, dispatch_drag_drop, dispatch_file_drop,
+    dispatch_hover, dispatch_key_down, dispatch_key_up, dispatch_modifiers_changed,
+    dispatch_mouse_down, dispatch_mouse_move, dispatch_mouse_up, dispatch_scroll,
 };
 use crate::style::{
     Align, FlexDir, GpuiRgba, Justify, NodeStyle, OverflowKind, PositionKind, ShadowKind,
@@ -27,6 +27,31 @@ use crate::{
     apply_pending_view_config, register_list_scroll_handle, register_view_entity,
     with_active_context,
 };
+
+#[derive(Debug, Clone)]
+pub struct LispDragPayload {
+    pub payload_id: u64,
+    pub label: String,
+}
+
+struct DragPreviewView {
+    label: String,
+}
+
+impl Render for DragPreviewView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgba(0x1e293be6))
+            .border_1()
+            .border_color(rgba(0x6366f1ff))
+            .text_color(rgba(0xf8fafcff))
+            .text_size(px(13.0))
+            .child(self.label.clone())
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct NodeEvents {
@@ -42,6 +67,8 @@ pub struct NodeEvents {
     pub on_scroll: Option<u64>,
     pub on_bounds: Option<u64>,
     pub on_file_drop: Option<u64>,
+    pub drag_payload: Option<(u64, String)>,
+    pub on_drop: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -627,6 +654,19 @@ fn wire_div_events(
             dispatch_file_drop(cb_id, view_id, window_id, &joined, window, cx);
         });
     }
+    if let Some(cb_id) = events.on_drop {
+        d = d.on_drop::<LispDragPayload>(move |payload, window, cx| {
+            dispatch_drag_drop(
+                cb_id,
+                view_id,
+                window_id,
+                payload.payload_id,
+                &payload.label,
+                window,
+                cx,
+            );
+        });
+    }
     d
 }
 
@@ -643,6 +683,7 @@ fn finalize_div_with_children(
     let needs_stateful = id.is_some()
         || events.on_click.is_some()
         || events.on_hover.is_some()
+        || events.drag_payload.is_some()
         || has_state_style(&style.active)
         || matches!(style.overflow_x, Some(OverflowKind::Scroll))
         || matches!(style.overflow_y, Some(OverflowKind::Scroll));
@@ -699,6 +740,16 @@ fn finalize_div_with_children(
         if let Some(cb_id) = events.on_click {
             s = s.on_click(move |ev, window, cx| {
                 dispatch_click(cb_id, view_id, window_id, ev, window, cx);
+            });
+        }
+        if let Some((payload_id, label)) = events.drag_payload {
+            let drag_value = LispDragPayload {
+                payload_id,
+                label: label.clone(),
+            };
+            s = s.on_drag(drag_value, move |drag, _pos, _window, cx| {
+                let text = drag.label.clone();
+                cx.new(|_| DragPreviewView { label: text })
             });
         }
         for child in children {

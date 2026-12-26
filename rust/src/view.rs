@@ -140,23 +140,109 @@ impl Focusable for LispView {
     }
 }
 
+impl LispView {
+    fn invoke_ime_query(
+        &self,
+        query_kind: u32,
+        arg_start: i64,
+        arg_end: i64,
+        arg_x: f32,
+        arg_y: f32,
+        arg_w: f32,
+        arg_h: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::events::GpuiImeQueryResult> {
+        let cb = callbacks().ime_query?;
+        let mut res = crate::events::GpuiImeQueryResult::default();
+        with_active_context(window, cx, || {
+            cb(
+                self.view_id,
+                query_kind,
+                arg_start,
+                arg_end,
+                arg_x,
+                arg_y,
+                arg_w,
+                arg_h,
+                &mut res as *mut crate::events::GpuiImeQueryResult,
+            );
+        });
+        if res.has_value != 0 {
+            Some(res)
+        } else {
+            if !res.text_utf8.is_null() {
+                unsafe {
+                    drop(std::ffi::CString::from_raw(res.text_utf8));
+                }
+            }
+            None
+        }
+    }
+}
+
 impl EntityInputHandler for LispView {
     fn text_for_range(
         &mut self,
-        _range: Range<usize>,
-        _adjusted_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
+        if let Some(res) = self.invoke_ime_query(
+            crate::events::GPUI_IME_QUERY_TEXT_FOR_RANGE,
+            range.start as i64,
+            range.end as i64,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            window,
+            cx,
+        ) {
+            if res.start >= 0 && res.end >= res.start {
+                *adjusted_range = Some((res.start as usize)..(res.end as usize));
+            }
+            if !res.text_utf8.is_null() {
+                let s = unsafe { std::ffi::CString::from_raw(res.text_utf8) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Some(s);
+            }
+            return Some(String::new());
+        }
         self.marked_text.clone()
     }
 
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(res) = self.invoke_ime_query(
+            crate::events::GPUI_IME_QUERY_SELECTED_RANGE,
+            -1,
+            -1,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            window,
+            cx,
+        ) {
+            if !res.text_utf8.is_null() {
+                unsafe {
+                    drop(std::ffi::CString::from_raw(res.text_utf8));
+                }
+            }
+            if res.start >= 0 && res.end >= res.start {
+                return Some(UTF16Selection {
+                    range: (res.start as usize)..(res.end as usize),
+                    reversed: res.reversed != 0,
+                });
+            }
+        }
         Some(UTF16Selection {
             range: 0..0,
             reversed: false,
@@ -165,9 +251,33 @@ impl EntityInputHandler for LispView {
 
     fn marked_text_range(
         &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if let Some(cb) = callbacks().ime_query {
+            let mut res = crate::events::GpuiImeQueryResult::default();
+            with_active_context(window, cx, || {
+                cb(
+                    self.view_id,
+                    crate::events::GPUI_IME_QUERY_MARKED_RANGE,
+                    -1,
+                    -1,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &mut res as *mut crate::events::GpuiImeQueryResult,
+                );
+            });
+            if !res.text_utf8.is_null() {
+                unsafe {
+                    drop(std::ffi::CString::from_raw(res.text_utf8));
+                }
+            }
+            if res.has_value != 0 && res.start >= 0 && res.end >= res.start {
+                return Some((res.start as usize)..(res.end as usize));
+            }
+        }
         self.marked_text
             .as_ref()
             .map(|s| 0..s.encode_utf16().count())
@@ -240,11 +350,32 @@ impl EntityInputHandler for LispView {
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let Some(res) = self.invoke_ime_query(
+            crate::events::GPUI_IME_QUERY_BOUNDS_FOR_RANGE,
+            range_utf16.start as i64,
+            range_utf16.end as i64,
+            f32::from(element_bounds.origin.x),
+            f32::from(element_bounds.origin.y),
+            f32::from(element_bounds.size.width),
+            f32::from(element_bounds.size.height),
+            window,
+            cx,
+        ) {
+            if !res.text_utf8.is_null() {
+                unsafe {
+                    drop(std::ffi::CString::from_raw(res.text_utf8));
+                }
+            }
+            return Some(Bounds::new(
+                point(px(res.bounds_x), px(res.bounds_y)),
+                size(px(res.bounds_w), px(res.bounds_h)),
+            ));
+        }
         if f32::from(self.ime_cursor_bounds.size.width) > 0.0
             && f32::from(self.ime_cursor_bounds.size.height) > 0.0
         {
@@ -256,10 +387,30 @@ impl EntityInputHandler for LispView {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        pt: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let Some(res) = self.invoke_ime_query(
+            crate::events::GPUI_IME_QUERY_CHAR_INDEX_FOR_POINT,
+            -1,
+            -1,
+            f32::from(pt.x),
+            f32::from(pt.y),
+            0.0,
+            0.0,
+            window,
+            cx,
+        ) {
+            if !res.text_utf8.is_null() {
+                unsafe {
+                    drop(std::ffi::CString::from_raw(res.text_utf8));
+                }
+            }
+            if res.char_index >= 0 {
+                return Some(res.char_index as usize);
+            }
+        }
         Some(0)
     }
 }

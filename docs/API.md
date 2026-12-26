@@ -94,6 +94,11 @@ Macro defining a CLOS subclass of `view`. Every slot with `:accessor` or `:write
 - `(on-blur view)` — called when `view`'s `FocusHandle` loses keyboard focus.
 - `(on-text-input view text &key range-start range-end)` — called when OS IME/text input commits `text`.
 - `(on-text-mark view text &key range-start range-end)` — called when OS IME updates marked/composing `text`.
+- `(selected-text-range view)` → `(values start end reversed-p)` or `nil` — report active UTF-16 selection range to OS IME (`EntityInputHandler`).
+- `(marked-text-range view)` → `(values start end)` or `nil` — report active UTF-16 IME composition range.
+- `(text-for-range view start end)` → `(values string adjusted-start adjusted-end)` or `nil` — supply surrounding buffer text to OS IME.
+- `(bounds-for-range view start end element-x element-y element-w element-h)` → `(values x y w h)` or `nil` — supply window-space glyph bounds for IME candidate placement.
+- `(character-index-for-point view x y)` → `integer` or `nil` — hit-test a window point to a UTF-16 character index for OS IME.
 - `(on-appearance-change view appearance)` — called on a window's root view when OS light/dark appearance changes (`:light`, `:vibrant-light`, `:dark`, `:vibrant-dark`).
 - `(on-window-resize view width height)` — called on a window's root view when logical window bounds change.
 
@@ -148,7 +153,10 @@ Open a native GPUI window hosting `view` as its root view. Readers on `window`: 
 
 ### Clipboard & Primary Selection
 - `(clipboard-read)` → `string` or `nil`
-- `(clipboard-write text)` → `text`
+- `(clipboard-write text &key metadata)` → `text` — writes `text`, optionally attaching a string `metadata` tag.
+- `(clipboard-read-metadata)` → `string` or `nil` — reads metadata attached to the current clipboard text item.
+- `(clipboard-write-image octets &key (format :png))` → `t` — writes encoded image bytes (`:png`, `:jpeg`, `:webp`, `:gif`, `:svg`, `:bmp`, `:tiff`, `:ico`).
+- `(clipboard-read-image)` → `(values octets format-keyword)` or `(values nil nil)`
 - `(primary-selection-read)` → `string` or `nil` (Linux/FreeBSD X11/Wayland; returns `nil` on macOS/Windows)
 - `(primary-selection-write text)` → `text` (no-op on macOS/Windows)
 
@@ -184,6 +192,8 @@ All container children automatically skip `nil`, flatten nested lists, coerce st
 | `(canvas (&rest props) &body commands)` / `make-canvas` | Batched 2D GPU canvas |
 | `(fill-rect x y w h color &key border-color border-width radius)` | Canvas filled/bordered rounded rectangle |
 | `(stroke-line x1 y1 x2 y2 color &key (width 1.0))` | Canvas anti-aliased line stroke |
+| `(fill-path color &rest ops)` / `(stroke-path color width &rest ops)` | Canvas filled/stroked vector paths (`move-to`, `line-to`, `quad-to`, `cubic-to`, `close-path`) |
+| `(clip-rect (x y w h) &body commands)` / `make-clip-rect` | Nested GPU `ContentMask` clip region around canvas commands |
 | `(draw-text x y text &key font-family (font-size 14.0) line-height (color :white) runs)` | Canvas shaped multi-span text |
 | `(uniform-list (&rest props) item-fn)` / `make-uniform-list` | Virtualized uniform-height scrollable list (`:id`, `:count`, plus style props) |
 | `(scroll-to-item list-id index &key (strategy :nearest))` | Scroll a `uniform-list` (`:top`, `:center`, `:bottom`, `:nearest`) |
@@ -200,7 +210,7 @@ All container children automatically skip `nil`, flatten nested lists, coerce st
 - **Appearance:** `:bg`/`:background` (color or `linear-gradient`), `:color`/`:text-color`, `:border`/`:border-width`, `:border-t`/`:border-r`/`:border-b`/`:border-l`, `:border-color`, `:border-dashed`, `:rounded`/`:radius`/`:border-radius` (number, `:none`..`:full`, or 4-element list), `:opacity`, `:shadow` (`:none`, `:sm`, `:md`, `:lg`, `:xl`, `:2xl`), `:cursor`, `:overflow`, `:overflow-x`, `:overflow-y` (`:visible`, `:hidden`, `:scroll`)
 - **Typography:** `:text-size`, `:font-weight` (`:thin`..`:black` or `100..900`), `:font-family`, `:text-align` (`:left`, `:center`, `:right`), `:line-height`, `:truncate`, `:whitespace` (`:nowrap`)
 - **Interactive States:** `:hover (:bg ... :color ... :border-color ...)`, `:hover-bg`, `:hover-color`, `:hover-border-color`, `:active (:bg ... :opacity ...)`, `:active-bg`, `:active-opacity`
-- **Events:** `:on-click`, `:on-mouse-down`, `:on-mouse-up`, `:on-mouse-move`, `:on-hover`, `:on-key-down`, `:capture-key-down`, `:on-key-up`, `:on-modifiers-changed`, `:on-scroll`, `:on-bounds`, `:on-file-drop`
+- **Events & Drag-and-Drop:** `:on-click`, `:on-mouse-down`, `:on-mouse-up`, `:on-mouse-move`, `:on-hover`, `:on-key-down`, `:capture-key-down`, `:on-key-up`, `:on-modifiers-changed`, `:on-scroll`, `:on-bounds`, `:on-file-drop`, `:drag-value`, `:drag-label`, `:on-drop`
 
 ---
 
@@ -217,12 +227,12 @@ All character indices are Common Lisp character offsets (translated automaticall
 ## 9. Events & Propagation
 
 `event` struct accessors:
-- `event-kind`: `:click`, `:mouse-down`, `:mouse-up`, `:mouse-move`, `:hover`, `:key-down`, `:key-up`, `:modifiers-changed`, `:scroll`, `:focus-in`, `:focus-out`, `:bounds-changed`, `:text-input`, `:text-mark`, `:appearance-changed`, `:file-drop`
+- `event-kind`: `:click`, `:mouse-down`, `:mouse-up`, `:mouse-move`, `:hover`, `:key-down`, `:key-up`, `:modifiers-changed`, `:scroll`, `:focus-in`, `:focus-out`, `:bounds-changed`, `:text-input`, `:text-mark`, `:appearance-changed`, `:file-drop`, `:drop`
 - Pointer: `event-x`, `event-y`, `event-button`, `event-click-count`, `event-hovered-p`
 - Scroll: `event-delta-x`, `event-delta-y`, `event-scroll-is-lines-p`, `event-scroll-phase`
 - Keyboard: `event-key`, `event-key-char`, `event-modifiers`, `event-is-held-p`, `event-prefer-character-input-p`, plus predicates `shift-p`, `control-p`, `alt-p`, `platform-p`, `function-p`
 - Bounds & IME: `event-bounds-x`, `event-bounds-y`, `event-bounds-width`, `event-bounds-height`, `event-range-start`, `event-range-end`, `event-text`
-- Appearance & File Drop: `event-appearance`, `event-paths` (list of dropped path strings on `:file-drop`)
+- Appearance & Drag/Drop: `event-appearance`, `event-paths` (dropped OS file paths on `:file-drop`), `event-drag-value` (dropped Lisp object on `:drop`)
 - Propagation control (call inside any event handler, or return `:stop` / `:prevent-default`): `(stop-propagation)`, `(prevent-default)`.
 
 ---

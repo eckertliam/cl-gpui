@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-#define GPUI_FFI_ABI_VERSION 2u
+#define GPUI_FFI_ABI_VERSION 3u
 
 typedef struct GpuiNode GpuiNode;
 typedef struct GpuiMenu GpuiMenu;
@@ -137,8 +137,17 @@ typedef enum {
     GPUI_EVENT_TEXT_INPUT = 13,
     GPUI_EVENT_TEXT_MARK = 14,
     GPUI_EVENT_APPEARANCE_CHANGED = 15,
-    GPUI_EVENT_FILE_DROP = 16
+    GPUI_EVENT_FILE_DROP = 16,
+    GPUI_EVENT_DROP = 17
 } GpuiEventKind;
+
+typedef enum {
+    GPUI_IME_QUERY_SELECTED_RANGE = 1,
+    GPUI_IME_QUERY_MARKED_RANGE = 2,
+    GPUI_IME_QUERY_TEXT_FOR_RANGE = 3,
+    GPUI_IME_QUERY_BOUNDS_FOR_RANGE = 4,
+    GPUI_IME_QUERY_CHAR_INDEX_FOR_POINT = 5
+} GpuiImeQueryKind;
 
 /* Modifier bitmask */
 #define GPUI_MOD_SHIFT    (1u << 0)
@@ -150,6 +159,19 @@ typedef enum {
 /* Event callback return bitflags */
 #define GPUI_ACTION_STOP_PROPAGATION (1u << 0)
 #define GPUI_ACTION_PREVENT_DEFAULT  (1u << 1)
+
+typedef struct {
+    uint8_t has_value;
+    uint8_t reversed;
+    int64_t start;
+    int64_t end;
+    float bounds_x;
+    float bounds_y;
+    float bounds_w;
+    float bounds_h;
+    int64_t char_index;
+    char *text_utf8;
+} GpuiImeQueryResult;
 
 typedef struct {
     uint32_t kind;
@@ -206,13 +228,24 @@ typedef void (*GpuiDialogCallback)(uint64_t request_id,
                                    int32_t status,
                                    int64_t choice_index,
                                    const char *payload_utf8);
+typedef void (*GpuiImeQueryCallback)(uint64_t view_id,
+                                     uint32_t query_kind,
+                                     int64_t arg_start,
+                                     int64_t arg_end,
+                                     float arg_x,
+                                     float arg_y,
+                                     float arg_w,
+                                     float arg_h,
+                                     GpuiImeQueryResult *out_result);
 typedef void (*GpuiReadyCallback)(void);
 
-/* Diagnostics */
+/* Diagnostics & memory */
 const char *gpui_version(void);
 uint32_t gpui_abi_version(void);
 const char *gpui_last_error(void);
+char *gpui_alloc_string(const char *s);
 void gpui_string_free(char *s);
+void gpui_bytes_free(uint8_t *data, size_t len);
 
 /* Lifecycle & runtime */
 int32_t gpui_set_callbacks(GpuiRenderCallback render_cb,
@@ -224,6 +257,7 @@ int32_t gpui_set_extra_callbacks(GpuiListItemCallback list_item_cb,
                                  GpuiListRangeBeginCallback list_range_begin_cb,
                                  GpuiTimerCallback timer_cb,
                                  GpuiDialogCallback dialog_cb);
+int32_t gpui_set_ime_query_callback(GpuiImeQueryCallback ime_query_cb);
 int32_t gpui_app_run(bool headless, GpuiReadyCallback on_ready);
 int32_t gpui_app_quit(void);
 
@@ -281,6 +315,10 @@ int32_t gpui_text_index_for_x(uint64_t window_id, const char *text, const char *
 /* Clipboard & primary selection */
 char *gpui_clipboard_read(void);
 int32_t gpui_clipboard_write(const char *text);
+int32_t gpui_clipboard_write_with_metadata(const char *text, const char *metadata);
+char *gpui_clipboard_read_metadata(void);
+int32_t gpui_clipboard_write_image(uint32_t format, const uint8_t *data, size_t len);
+uint8_t *gpui_clipboard_read_image(uint32_t *out_format, size_t *out_len);
 char *gpui_primary_read(void);
 int32_t gpui_primary_write(const char *text);
 
@@ -291,6 +329,7 @@ int32_t gpui_window_dispatch_scroll(uint64_t window_id, float x, float y, float 
 int32_t gpui_window_dispatch_key(uint64_t window_id, const char *key, uint32_t modifiers);
 int32_t gpui_window_dispatch_key_up(uint64_t window_id, const char *key, uint32_t modifiers);
 int32_t gpui_window_dispatch_text_input(uint64_t window_id, uint64_t view_id, const char *text);
+char *gpui_window_probe_ime_queries(uint64_t window_id, uint64_t view_id);
 
 /* Element constructors */
 GpuiNode *gpui_node_div(const char *id_or_null);
@@ -309,6 +348,15 @@ void gpui_canvas_fill_rect(GpuiNode *node, float x, float y, float w, float h,
                            float border_width, float corner_radius);
 void gpui_canvas_stroke_line(GpuiNode *node, float x1, float y1, float x2, float y2,
                              float r, float g, float b, float a, float width);
+void gpui_canvas_begin_path(GpuiNode *node, bool fill, float stroke_width,
+                            float r, float g, float b, float a);
+void gpui_canvas_path_move_to(GpuiNode *node, float x, float y);
+void gpui_canvas_path_line_to(GpuiNode *node, float x, float y);
+void gpui_canvas_path_quad_to(GpuiNode *node, float cx, float cy, float x, float y);
+void gpui_canvas_path_cubic_to(GpuiNode *node, float c1x, float c1y, float c2x, float c2y, float x, float y);
+void gpui_canvas_path_close(GpuiNode *node);
+void gpui_canvas_push_clip(GpuiNode *node, float x, float y, float w, float h);
+void gpui_canvas_pop_clip(GpuiNode *node);
 void gpui_canvas_draw_text(GpuiNode *node, float x, float y, const char *utf8_text,
                            const char *font_family, float font_size, float line_height,
                            float r, float g, float b, float a);
@@ -409,6 +457,8 @@ void gpui_node_on_modifiers_changed(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_scroll(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_bounds(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_file_drop(GpuiNode *node, uint64_t callback_id);
+void gpui_node_on_drag(GpuiNode *node, uint64_t payload_id, const char *label);
+void gpui_node_on_drop(GpuiNode *node, uint64_t callback_id);
 
 #ifdef __cplusplus
 }

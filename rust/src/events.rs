@@ -29,6 +29,13 @@ pub const GPUI_EVENT_TEXT_INPUT: u32 = 13;
 pub const GPUI_EVENT_TEXT_MARK: u32 = 14;
 pub const GPUI_EVENT_APPEARANCE_CHANGED: u32 = 15;
 pub const GPUI_EVENT_FILE_DROP: u32 = 16;
+pub const GPUI_EVENT_DROP: u32 = 17;
+
+pub const GPUI_IME_QUERY_SELECTED_RANGE: u32 = 1;
+pub const GPUI_IME_QUERY_MARKED_RANGE: u32 = 2;
+pub const GPUI_IME_QUERY_TEXT_FOR_RANGE: u32 = 3;
+pub const GPUI_IME_QUERY_BOUNDS_FOR_RANGE: u32 = 4;
+pub const GPUI_IME_QUERY_CHAR_INDEX_FOR_POINT: u32 = 5;
 
 pub const GPUI_MOD_SHIFT: u32 = 1 << 0;
 pub const GPUI_MOD_CONTROL: u32 = 1 << 1;
@@ -39,6 +46,39 @@ pub const GPUI_MOD_FUNCTION: u32 = 1 << 4;
 /// Bitflags returned by `GpuiEventCallback`.
 pub const GPUI_ACTION_STOP_PROPAGATION: u32 = 1 << 0;
 pub const GPUI_ACTION_PREVENT_DEFAULT: u32 = 1 << 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuiImeQueryResult {
+    pub has_value: u8,
+    pub reversed: u8,
+    pub start: i64,
+    pub end: i64,
+    pub bounds_x: f32,
+    pub bounds_y: f32,
+    pub bounds_w: f32,
+    pub bounds_h: f32,
+    pub char_index: i64,
+    /// Owned UTF-8 C string allocated via `gpui_alloc_string` (or NULL). Rust reclaims it.
+    pub text_utf8: *mut c_char,
+}
+
+impl Default for GpuiImeQueryResult {
+    fn default() -> Self {
+        Self {
+            has_value: 0,
+            reversed: 0,
+            start: -1,
+            end: -1,
+            bounds_x: 0.0,
+            bounds_y: 0.0,
+            bounds_w: 0.0,
+            bounds_h: 0.0,
+            char_index: -1,
+            text_utf8: ptr::null_mut(),
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +150,17 @@ pub type GpuiListRangeBeginCallback = extern "C" fn(callback_id: u64);
 pub type GpuiTimerCallback = extern "C" fn(timer_id: u64);
 pub type GpuiDialogCallback =
     extern "C" fn(request_id: u64, status: i32, choice_index: i64, payload_utf8: *const c_char);
+pub type GpuiImeQueryCallback = extern "C" fn(
+    view_id: u64,
+    query_kind: u32,
+    arg_start: i64,
+    arg_end: i64,
+    arg_x: f32,
+    arg_y: f32,
+    arg_w: f32,
+    arg_h: f32,
+    out_result: *mut GpuiImeQueryResult,
+);
 pub type GpuiReadyCallback = extern "C" fn();
 
 #[derive(Clone, Copy, Default)]
@@ -123,6 +174,7 @@ pub struct CallbackTable {
     pub list_range_begin: Option<GpuiListRangeBeginCallback>,
     pub timer: Option<GpuiTimerCallback>,
     pub dialog: Option<GpuiDialogCallback>,
+    pub ime_query: Option<GpuiImeQueryCallback>,
 }
 
 static CALLBACKS: RwLock<CallbackTable> = RwLock::new(CallbackTable {
@@ -135,6 +187,7 @@ static CALLBACKS: RwLock<CallbackTable> = RwLock::new(CallbackTable {
     list_range_begin: None,
     timer: None,
     dialog: None,
+    ime_query: None,
 });
 
 pub fn set_callbacks(table: CallbackTable) {
@@ -154,6 +207,12 @@ pub fn set_extra_callbacks(
         guard.list_range_begin = list_range_begin;
         guard.timer = timer;
         guard.dialog = dialog;
+    }
+}
+
+pub fn set_ime_query_callback(ime_query: Option<GpuiImeQueryCallback>) {
+    if let Ok(mut guard) = CALLBACKS.write() {
+        guard.ime_query = ime_query;
     }
 }
 
@@ -516,6 +575,25 @@ pub fn dispatch_file_drop(
     let text_cstr = CString::new(paths_joined).ok();
     let ffi_ev = GpuiEvent {
         kind: GPUI_EVENT_FILE_DROP,
+        text: text_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        ..Default::default()
+    };
+    invoke_event(callback_id, view_id, window_id, &ffi_ev, window, cx);
+}
+
+pub fn dispatch_drag_drop(
+    callback_id: u64,
+    view_id: u64,
+    window_id: u64,
+    payload_id: u64,
+    label: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text_cstr = CString::new(label).ok();
+    let ffi_ev = GpuiEvent {
+        kind: GPUI_EVENT_DROP,
+        range_start: payload_id as i64,
         text: text_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         ..Default::default()
     };

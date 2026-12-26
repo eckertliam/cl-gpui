@@ -1,7 +1,7 @@
 (in-package #:cl-gpui)
 
 ;;; ---------------------------------------------------------------------------
-;;; General-Purpose 2D GPU Canvas Draw Commands
+;;; General-Purpose 2D GPU Canvas Draw Commands (Rects, Lines, Paths, Clip, Text)
 ;;; ---------------------------------------------------------------------------
 
 (defstruct canvas-command
@@ -38,6 +38,31 @@
   (color :white)
   (runs nil :type list))
 
+(defstruct (path-op (:constructor %make-path-op))
+  "A single vector path segment (move-to, line-to, quad-to, cubic-to, close-path)."
+  (kind :move-to :type keyword)
+  (x 0.0f0 :type single-float)
+  (y 0.0f0 :type single-float)
+  (c1x 0.0f0 :type single-float)
+  (c1y 0.0f0 :type single-float)
+  (c2x 0.0f0 :type single-float)
+  (c2y 0.0f0 :type single-float))
+
+(defstruct (draw-path-cmd (:include canvas-command)
+                          (:constructor %make-draw-path-cmd))
+  (fill-p t :type boolean)
+  (stroke-width 1.0f0 :type single-float)
+  (color :white)
+  (ops nil :type list))
+
+(defstruct (clip-rect-cmd (:include canvas-command)
+                          (:constructor %make-clip-rect-cmd))
+  (x 0.0f0 :type single-float)
+  (y 0.0f0 :type single-float)
+  (w 0.0f0 :type single-float)
+  (h 0.0f0 :type single-float)
+  (commands nil :type list))
+
 (defun fill-rect (x y w h color &key border-color (border-width 0.0f0) (radius 0.0f0))
   "Create a filled (and optionally bordered/rounded) rectangle draw command."
   (%make-fill-rect-cmd
@@ -67,6 +92,57 @@
    :color color
    :runs runs))
 
+(defun move-to (x y)
+  "Move the vector path pen to (X, Y)."
+  (%make-path-op :kind :move-to :x (%float x) :y (%float y)))
+
+(defun line-to (x y)
+  "Append a straight line segment to (X, Y)."
+  (%make-path-op :kind :line-to :x (%float x) :y (%float y)))
+
+(defun quad-to (cx cy x y)
+  "Append a quadratic Bézier curve with control point (CX, CY) ending at (X, Y)."
+  (%make-path-op :kind :quad-to :c1x (%float cx) :c1y (%float cy) :x (%float x) :y (%float y)))
+
+(defun cubic-to (c1x c1y c2x c2y x y)
+  "Append a cubic Bézier curve with control points (C1X, C1Y), (C2X, C2Y) ending at (X, Y)."
+  (%make-path-op :kind :cubic-to
+                 :c1x (%float c1x) :c1y (%float c1y)
+                 :c2x (%float c2x) :c2y (%float c2y)
+                 :x (%float x) :y (%float y)))
+
+(defun close-path ()
+  "Close the current vector path subpath."
+  (%make-path-op :kind :close))
+
+(defun %flatten-path-ops (items)
+  (let ((acc nil))
+    (labels ((walk (x)
+               (typecase x
+                 (null nil)
+                 (path-op (push x acc))
+                 (list (dolist (el x) (walk el)))
+                 (t (error 'gpui-error
+                           :message (format nil "Expected PATH-OP, got ~S" x))))))
+      (dolist (item items) (walk item)))
+    (nreverse acc)))
+
+(defun fill-path (color &rest ops)
+  "Create a filled 2D vector path command with COLOR and path segments OPS."
+  (%make-draw-path-cmd
+   :fill-p t
+   :stroke-width 0.0f0
+   :color color
+   :ops (%flatten-path-ops ops)))
+
+(defun stroke-path (color width &rest ops)
+  "Create a stroked 2D vector path command with COLOR, stroke WIDTH, and path segments OPS."
+  (%make-draw-path-cmd
+   :fill-p nil
+   :stroke-width (%float width)
+   :color color
+   :ops (%flatten-path-ops ops)))
+
 (defun %flatten-canvas-commands (items)
   (let ((acc nil))
     (labels ((walk (x)
@@ -78,6 +154,16 @@
                            :message (format nil "Expected CANVAS-COMMAND, got ~S" x))))))
       (dolist (item items) (walk item)))
     (nreverse acc)))
+
+(defun make-clip-rect (x y w h &rest commands)
+  "Construct a clipped sub-batch of canvas draw COMMANDS restricted to (X, Y, W, H)."
+  (%make-clip-rect-cmd
+   :x (%float x) :y (%float y) :w (%float w) :h (%float h)
+   :commands (%flatten-canvas-commands commands)))
+
+(defmacro clip-rect ((x y w h) &body commands)
+  "Clip all canvas draw COMMANDS inside the body to the rectangle (X, Y, W, H)."
+  `(make-clip-rect ,x ,y ,w ,h ,@commands))
 
 (defun %emit-canvas-commands (ptr commands)
   (dolist (cmd commands)
@@ -106,6 +192,36 @@
           (stroke-line-cmd-x2 cmd) (stroke-line-cmd-y2 cmd)
           (color-r c) (color-g c) (color-b c) (color-a c)
           (stroke-line-cmd-width cmd))))
+      (draw-path-cmd
+       (let ((c (coerce-color (draw-path-cmd-color cmd))))
+         (cl-gpui.ffi:%gpui-canvas-begin-path
+          ptr
+          (draw-path-cmd-fill-p cmd)
+          (draw-path-cmd-stroke-width cmd)
+          (color-r c) (color-g c) (color-b c) (color-a c))
+         (dolist (op (draw-path-cmd-ops cmd))
+           (ecase (path-op-kind op)
+             (:move-to
+              (cl-gpui.ffi:%gpui-canvas-path-move-to ptr (path-op-x op) (path-op-y op)))
+             (:line-to
+              (cl-gpui.ffi:%gpui-canvas-path-line-to ptr (path-op-x op) (path-op-y op)))
+             (:quad-to
+              (cl-gpui.ffi:%gpui-canvas-path-quad-to
+               ptr (path-op-c1x op) (path-op-c1y op) (path-op-x op) (path-op-y op)))
+             (:cubic-to
+              (cl-gpui.ffi:%gpui-canvas-path-cubic-to
+               ptr (path-op-c1x op) (path-op-c1y op)
+               (path-op-c2x op) (path-op-c2y op)
+               (path-op-x op) (path-op-y op)))
+             (:close
+              (cl-gpui.ffi:%gpui-canvas-path-close ptr))))))
+      (clip-rect-cmd
+       (cl-gpui.ffi:%gpui-canvas-push-clip
+        ptr
+        (clip-rect-cmd-x cmd) (clip-rect-cmd-y cmd)
+        (clip-rect-cmd-w cmd) (clip-rect-cmd-h cmd))
+       (%emit-canvas-commands ptr (clip-rect-cmd-commands cmd))
+       (cl-gpui.ffi:%gpui-canvas-pop-clip ptr))
       (draw-text-cmd
        (let ((c (coerce-color (draw-text-cmd-color cmd)))
              (fam (draw-text-cmd-font-family cmd)))

@@ -1,4 +1,5 @@
 SBCL ?= sbcl
+ECL ?= ecl
 CARGO ?= cargo
 PROFILE ?= debug
 
@@ -8,7 +9,7 @@ else
 CARGO_FLAGS :=
 endif
 
-.PHONY: all build-rust build-rust-release fetch-prebuilt test-rust test-lisp test run-hello run-counter run-todo run-showcase clean
+.PHONY: all build-rust build-rust-release fetch-prebuilt test-rust test-lisp test-ecl test run-hello run-counter run-todo run-showcase run-desktop-demo clean
 
 all: build-rust
 
@@ -30,6 +31,15 @@ test-lisp: build-rust
 	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
 	  --eval '(asdf:load-system "cl-gpui/examples")' \
 	  --eval '(asdf:test-system "cl-gpui")'
+
+test-ecl: build-rust
+	$(ECL) --norc \
+	  --eval '(require :asdf)' \
+	  --eval '(asdf:initialize-source-registry (list :source-registry (list :tree "/usr/share/common-lisp/source/") :inherit-configuration))' \
+	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+	  --eval '(asdf:load-system "cl-gpui/examples")' \
+	  --eval '(asdf:test-system "cl-gpui")' \
+	  --eval '(ext:quit 0)'
 
 test: test-rust test-lisp
 
@@ -60,6 +70,13 @@ run-showcase: build-rust
 	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
 	  --eval '(asdf:load-system "cl-gpui/examples")' \
 	  --eval '(cl-gpui/examples/canvas-showcase:main)'
+
+run-desktop-demo: build-rust
+	$(SBCL) --non-interactive \
+	  --eval '(require :asdf)' \
+	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+	  --eval '(asdf:load-system "cl-gpui/examples")' \
+	  --eval '(cl-gpui/examples/desktop-demo:main)'
 
 clean:
 	cd rust && $(CARGO) clean

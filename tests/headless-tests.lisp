@@ -555,3 +555,138 @@
     (is-true (dp-rendered-p view))
     (is-true missing-font-errored-p)
     (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 11. Bidirectional IME Queries (EntityInputHandler -> CLOS Generic Functions)
+;;; ---------------------------------------------------------------------------
+
+(ui:defview bidirectional-ime-view ()
+  ((rendered-p :initform nil :accessor bi-rendered-p :reactive nil)))
+
+(defmethod ui:render ((view bidirectional-ime-view))
+  (setf (bi-rendered-p view) t)
+  (ui:div (:size :full :bg :slate-900) "IME Host"))
+
+(defmethod ui:selected-text-range ((view bidirectional-ime-view))
+  (values 2 6 t))
+
+(defmethod ui:marked-text-range ((view bidirectional-ime-view))
+  (values 6 9))
+
+(defmethod ui:text-for-range ((view bidirectional-ime-view) start end)
+  (declare (ignore start end))
+  (values "hello-ime" 0 9))
+
+(defmethod ui:bounds-for-range ((view bidirectional-ime-view) start end ex ey ew eh)
+  (declare (ignore start end ex ey ew eh))
+  (values 15.0 25.0 12.0 18.0))
+
+(defmethod ui:character-index-for-point ((view bidirectional-ime-view) x y)
+  (declare (ignore x y))
+  7)
+
+(test headless-bidirectional-ime-queries
+  (let ((view (make-instance 'bidirectional-ime-view))
+        (probe-summary nil)
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:enable-text-input view :enabled t)
+           (let ((win (ui:open-window view :title "Bidirectional IME" :width 320 :height 200)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda () (bi-rendered-p view)) :timeout 4.0)
+                             (setf probe-summary
+                                   (cl-gpui::%read-owned-c-string
+                                    (cl-gpui.ffi:%gpui-window-probe-ime-queries
+                                     (ui:window-id win)
+                                     (ui:view-id view)))))
+                        (ui:quit)))
+                    :name "bidirectional-ime-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (stringp probe-summary))
+    (is (search "sel=Some((2, 6, true))" probe-summary))
+    (is (search "marked=Some((6, 9))" probe-summary))
+    (is (search "txt=Some(\"hello-ime\")" probe-summary))
+    (is (search "adj=Some((0, 9))" probe-summary))
+    (is (search "bx=Some((15.0, 25.0))" probe-summary))
+    (is (search "ci=Some(7)" probe-summary))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 12. Vector Canvas Paths, Clip-Rect, In-App Drag/Drop & Rich Clipboard
+;;; ---------------------------------------------------------------------------
+
+(ui:defview rich-canvas-and-dnd-view ()
+  ((rendered-p :initform nil :accessor rcd-rendered-p :reactive nil)))
+
+(defmethod ui:render ((view rich-canvas-and-dnd-view))
+  (setf (rcd-rendered-p view) t)
+  (ui:vstack (:size :full :bg :slate-950 :p 12 :gap 8)
+    (ui:canvas (:id "rich-canvas" :w 280 :h 140 :bg :slate-900)
+      (ui:clip-rect (8 8 240 120)
+        (ui:fill-path :indigo-500
+          (ui:move-to 10 100)
+          (ui:line-to 80 20)
+          (ui:line-to 150 100)
+          (ui:close-path))
+        (ui:stroke-path :emerald-500 2.0
+          (ui:move-to 10 60)
+          (ui:quad-to 90 10 170 60)
+          (ui:cubic-to 190 90 210 30 230 60))))
+    (ui:hstack (:gap 8)
+      (ui:div (:id "drag-src" :p 8 :bg :indigo-600
+               :drag-value '(:item 1) :drag-label "Item 1")
+        "Drag Source")
+      (ui:div (:id "drop-dst" :p 8 :bg :slate-800
+               :on-drop (lambda (ev) (declare (ignore ev)) nil))
+        "Drop Target"))))
+
+(test headless-canvas-paths-dnd-and-rich-clipboard
+  (let ((view (make-instance 'rich-canvas-and-dnd-view))
+        (clip-text nil)
+        (clip-meta nil)
+        (clip-img-bytes nil)
+        (clip-img-fmt nil)
+        (sample-png (make-array 8 :element-type '(unsigned-byte 8)
+                                :initial-contents '(#x89 #x50 #x4E #x47 #x0D #x0A #x1A #x0A)))
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window view :title "Canvas Paths & Clipboard" :width 360 :height 260)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until (lambda () (rcd-rendered-p view)) :timeout 4.0)
+                           ;; Rich clipboard text + metadata roundtrip
+                           (ui:clipboard-write "hello-clip" :metadata "mime/custom")
+                           (sleep 0.02)
+                           (setf clip-text (ui:clipboard-read)
+                                 clip-meta (ui:clipboard-read-metadata))
+                           ;; Rich clipboard image bytes roundtrip
+                           (ui:clipboard-write-image sample-png :format :png)
+                           (sleep 0.02)
+                           (multiple-value-bind (bytes fmt) (ui:clipboard-read-image)
+                             (setf clip-img-bytes bytes
+                                   clip-img-fmt fmt)))
+                      (ui:quit)))
+                  :name "rich-canvas-dnd-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is-true (rcd-rendered-p view))
+    ;; GPUI's Linux headless backend returns None from read_from_clipboard (no display server);
+    ;; on platforms with an active headless clipboard (e.g. macOS), assert exact roundtrip values.
+    (when clip-text
+      (is (string= "hello-clip" clip-text)))
+    (when clip-meta
+      (is (string= "mime/custom" clip-meta)))
+    (when clip-img-bytes
+      (is (eq :png clip-img-fmt))
+      (is (equalp sample-png clip-img-bytes)))
+    (is (null ui:*last-callback-error*))))

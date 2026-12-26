@@ -37,7 +37,8 @@
   :components ((:file "hello-world")
                (:file "counter")
                (:file "todo")
-               (:file "canvas-showcase")))
+               (:file "canvas-showcase")
+               (:file "desktop-demo")))
 
 (asdf:defsystem "cl-gpui/tests"
   :description "Unit and headless integration test suite for cl-gpui."

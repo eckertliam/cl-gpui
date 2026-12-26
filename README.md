@@ -245,6 +245,7 @@ make run-hello
 make run-counter
 make run-todo
 make run-showcase
+make run-desktop-demo
 ```
 
 ### Common Lisp Dependencies

@@ -10,7 +10,7 @@ env:
 
 jobs:
   test-linux:
-    name: Rust & SBCL Headless Tests (Ubuntu)
+    name: Rust, SBCL & ECL Headless Tests (Ubuntu)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,7 @@ jobs:
             libxkbcommon-x11-dev \
             pkg-config \
             sbcl \
+            ecl \
             cl-cffi \
             cl-alexandria \
             cl-bordeaux-threads \
@@ -62,9 +63,19 @@ jobs:
             --eval '(asdf:load-system "cl-gpui/examples")' \
             --eval '(asdf:test-system "cl-gpui")'
 
+      - name: Run Common Lisp unit and headless GPUI integration tests (ECL)
+        run: |
+          ecl --norc \
+            --eval '(require :asdf)' \
+            --eval '(asdf:initialize-source-registry (list :source-registry (list :tree "/usr/share/common-lisp/source/") :inherit-configuration))' \
+            --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+            --eval '(asdf:load-system "cl-gpui/examples")' \
+            --eval '(asdf:test-system "cl-gpui")' \
+            --eval '(ext:quit 0)'
+
   test-macos:
     name: Rust & SBCL Headless Tests (macOS)
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -89,7 +100,6 @@ jobs:
         run: brew install sbcl
 
       - name: Cache Quicklisp distribution
-        id: ql-cache
         uses: actions/cache@v4
         with:
           path: ~/quicklisp
@@ -114,8 +124,8 @@ jobs:
             --eval '(asdf:load-system "cl-gpui/examples")' \
             --eval '(asdf:test-system "cl-gpui")'
 
-  build-windows:
-    name: Rust Bridge Build (Windows)
+  test-windows:
+    name: Rust & SBCL Tests (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -136,3 +146,36 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo build --lib
           cargo test
+
+      - name: Install SBCL via Chocolatey
+        shell: pwsh
+        run: |
+          choco install sbcl -y --no-progress
+          echo "C:\Program Files\Steel Bank Common Lisp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache Quicklisp distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/quicklisp
+          key: quicklisp-windows-v1
+
+      - name: Bootstrap Quicklisp and Common Lisp dependencies (Windows SBCL)
+        shell: bash
+        run: |
+          if [ ! -f "$HOME/quicklisp/setup.lisp" ]; then
+            curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o quicklisp.lisp
+            sbcl --non-interactive --load quicklisp.lisp \
+              --eval '(quicklisp-quickstart:install)'
+          fi
+          sbcl --non-interactive \
+            --load "$HOME/quicklisp/setup.lisp" \
+            --eval '(ql:quickload (list "cffi" "alexandria" "bordeaux-threads" "fiveam"))'
+
+      - name: Run Common Lisp unit and headless GPUI integration tests (Windows SBCL)
+        shell: bash
+        run: |
+          sbcl --non-interactive \
+            --load "$HOME/quicklisp/setup.lisp" \
+            --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+            --eval '(asdf:load-system "cl-gpui/examples")' \
+            --eval '(asdf:test-system "cl-gpui")'

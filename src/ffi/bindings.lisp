@@ -16,6 +16,13 @@
 (defconstant +event-text-mark+ 14)
 (defconstant +event-appearance-changed+ 15)
 (defconstant +event-file-drop+ 16)
+(defconstant +event-drop+ 17)
+
+(defconstant +ime-query-selected-range+ 1)
+(defconstant +ime-query-marked-range+ 2)
+(defconstant +ime-query-text-for-range+ 3)
+(defconstant +ime-query-bounds-for-range+ 4)
+(defconstant +ime-query-char-index-for-point+ 5)
 
 (defconstant +mod-shift+ 1)
 (defconstant +mod-control+ 2)
@@ -25,6 +32,18 @@
 
 (defconstant +action-stop-propagation+ 1)
 (defconstant +action-prevent-default+ 2)
+
+(cffi:defcstruct gpui-ime-query-result-t
+  (has-value :uint8)
+  (reversed :uint8)
+  (start :int64)
+  (end :int64)
+  (bounds-x :float)
+  (bounds-y :float)
+  (bounds-w :float)
+  (bounds-h :float)
+  (char-index :int64)
+  (text-utf8 :pointer))
 
 (cffi:defcstruct gpui-event-t
   (kind :uint32)
@@ -66,7 +85,9 @@
 (cffi:defcfun ("gpui_version" %gpui-version) :string)
 (cffi:defcfun ("gpui_abi_version" %gpui-abi-version) :uint32)
 (cffi:defcfun ("gpui_last_error" %gpui-last-error) :string)
+(cffi:defcfun ("gpui_alloc_string" %gpui-alloc-string) :pointer (s :string))
 (cffi:defcfun ("gpui_string_free" %gpui-string-free) :void (s :pointer))
+(cffi:defcfun ("gpui_bytes_free" %gpui-bytes-free) :void (data :pointer) (len :size))
 
 (cffi:defcfun ("gpui_set_callbacks" %gpui-set-callbacks) :int32
   (render-cb :pointer)
@@ -80,6 +101,9 @@
   (list-range-begin-cb :pointer)
   (timer-cb :pointer)
   (dialog-cb :pointer))
+
+(cffi:defcfun ("gpui_set_ime_query_callback" %gpui-set-ime-query-callback) :int32
+  (ime-query-cb :pointer))
 
 (cffi:defcfun ("gpui_app_run" %gpui-app-run) :int32
   (headless :bool)
@@ -268,6 +292,17 @@
 
 (cffi:defcfun ("gpui_clipboard_read" %gpui-clipboard-read) :pointer)
 (cffi:defcfun ("gpui_clipboard_write" %gpui-clipboard-write) :int32 (text :string))
+(cffi:defcfun ("gpui_clipboard_write_with_metadata" %gpui-clipboard-write-with-metadata) :int32
+  (text :string)
+  (metadata :string))
+(cffi:defcfun ("gpui_clipboard_read_metadata" %gpui-clipboard-read-metadata) :pointer)
+(cffi:defcfun ("gpui_clipboard_write_image" %gpui-clipboard-write-image) :int32
+  (format :uint32)
+  (data :pointer)
+  (len :size))
+(cffi:defcfun ("gpui_clipboard_read_image" %gpui-clipboard-read-image) :pointer
+  (out-format :pointer)
+  (out-len :pointer))
 (cffi:defcfun ("gpui_primary_read" %gpui-primary-read) :pointer)
 (cffi:defcfun ("gpui_primary_write" %gpui-primary-write) :int32 (text :string))
 
@@ -309,6 +344,10 @@
   (window-id :uint64)
   (view-id :uint64)
   (text :string))
+
+(cffi:defcfun ("gpui_window_probe_ime_queries" %gpui-window-probe-ime-queries) :pointer
+  (window-id :uint64)
+  (view-id :uint64))
 
 ;; Element constructors
 
@@ -387,6 +426,54 @@
   (b :float)
   (a :float)
   (width :float))
+
+(cffi:defcfun ("gpui_canvas_begin_path" %gpui-canvas-begin-path) :void
+  (node :pointer)
+  (fill :bool)
+  (stroke-width :float)
+  (r :float)
+  (g :float)
+  (b :float)
+  (a :float))
+
+(cffi:defcfun ("gpui_canvas_path_move_to" %gpui-canvas-path-move-to) :void
+  (node :pointer)
+  (x :float)
+  (y :float))
+
+(cffi:defcfun ("gpui_canvas_path_line_to" %gpui-canvas-path-line-to) :void
+  (node :pointer)
+  (x :float)
+  (y :float))
+
+(cffi:defcfun ("gpui_canvas_path_quad_to" %gpui-canvas-path-quad-to) :void
+  (node :pointer)
+  (cx :float)
+  (cy :float)
+  (x :float)
+  (y :float))
+
+(cffi:defcfun ("gpui_canvas_path_cubic_to" %gpui-canvas-path-cubic-to) :void
+  (node :pointer)
+  (c1x :float)
+  (c1y :float)
+  (c2x :float)
+  (c2y :float)
+  (x :float)
+  (y :float))
+
+(cffi:defcfun ("gpui_canvas_path_close" %gpui-canvas-path-close) :void
+  (node :pointer))
+
+(cffi:defcfun ("gpui_canvas_push_clip" %gpui-canvas-push-clip) :void
+  (node :pointer)
+  (x :float)
+  (y :float)
+  (w :float)
+  (h :float))
+
+(cffi:defcfun ("gpui_canvas_pop_clip" %gpui-canvas-pop-clip) :void
+  (node :pointer))
 
 (cffi:defcfun ("gpui_canvas_draw_text" %gpui-canvas-draw-text) :void
   (node :pointer)
@@ -783,5 +870,14 @@
   (callback-id :uint64))
 
 (cffi:defcfun ("gpui_node_on_file_drop" %gpui-node-on-file-drop) :void
+  (node :pointer)
+  (callback-id :uint64))
+
+(cffi:defcfun ("gpui_node_on_drag" %gpui-node-on-drag) :void
+  (node :pointer)
+  (payload-id :uint64)
+  (label :string))
+
+(cffi:defcfun ("gpui_node_on_drop" %gpui-node-on-drop) :void
   (node :pointer)
   (callback-id :uint64))

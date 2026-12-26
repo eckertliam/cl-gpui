@@ -186,6 +186,69 @@
     (error (c)
       (%record-callback-error 'window-close c))))
 
+(cffi:defcallback %ime-query-trampoline :void ((view-id :uint64)
+                                               (query-kind :uint32)
+                                               (arg-start :int64)
+                                               (arg-end :int64)
+                                               (arg-x :float)
+                                               (arg-y :float)
+                                               (arg-w :float)
+                                               (arg-h :float)
+                                               (out-ptr :pointer))
+  (handler-case
+      (let ((view (find-view view-id)))
+        (when (and view (not (cffi:null-pointer-p out-ptr)))
+          (cffi:with-foreign-slots ((cl-gpui.ffi::has-value
+                                     cl-gpui.ffi::reversed
+                                     cl-gpui.ffi::start
+                                     cl-gpui.ffi::end
+                                     cl-gpui.ffi::bounds-x
+                                     cl-gpui.ffi::bounds-y
+                                     cl-gpui.ffi::bounds-w
+                                     cl-gpui.ffi::bounds-h
+                                     cl-gpui.ffi::char-index
+                                     cl-gpui.ffi::text-utf8)
+                                    out-ptr (:struct cl-gpui.ffi:gpui-ime-query-result-t))
+            (case query-kind
+              (#.cl-gpui.ffi:+ime-query-selected-range+
+               (multiple-value-bind (start end reversed) (selected-text-range view)
+                 (when (and (integerp start) (integerp end))
+                   (setf cl-gpui.ffi::has-value 1
+                         cl-gpui.ffi::start start
+                         cl-gpui.ffi::end end
+                         cl-gpui.ffi::reversed (if reversed 1 0)))))
+              (#.cl-gpui.ffi:+ime-query-marked-range+
+               (multiple-value-bind (start end) (marked-text-range view)
+                 (when (and (integerp start) (integerp end))
+                   (setf cl-gpui.ffi::has-value 1
+                         cl-gpui.ffi::start start
+                         cl-gpui.ffi::end end))))
+              (#.cl-gpui.ffi:+ime-query-text-for-range+
+               (multiple-value-bind (txt adj-start adj-end)
+                   (text-for-range view arg-start arg-end)
+                 (when txt
+                   (setf cl-gpui.ffi::has-value 1
+                         cl-gpui.ffi::start (if (integerp adj-start) adj-start -1)
+                         cl-gpui.ffi::end (if (integerp adj-end) adj-end -1)
+                         cl-gpui.ffi::text-utf8
+                         (cl-gpui.ffi:%gpui-alloc-string (princ-to-string txt))))))
+              (#.cl-gpui.ffi:+ime-query-bounds-for-range+
+               (multiple-value-bind (bx by bw bh)
+                   (bounds-for-range view arg-start arg-end arg-x arg-y arg-w arg-h)
+                 (when (and bx by bw bh)
+                   (setf cl-gpui.ffi::has-value 1
+                         cl-gpui.ffi::bounds-x (%float bx)
+                         cl-gpui.ffi::bounds-y (%float by)
+                         cl-gpui.ffi::bounds-w (%float bw)
+                         cl-gpui.ffi::bounds-h (%float bh)))))
+              (#.cl-gpui.ffi:+ime-query-char-index-for-point+
+               (let ((idx (character-index-for-point view arg-x arg-y)))
+                 (when (integerp idx)
+                   (setf cl-gpui.ffi::has-value 1
+                         cl-gpui.ffi::char-index idx))))))))
+    (error (c)
+      (%record-callback-error 'ime-query c))))
+
 (cffi:defcallback %ready-trampoline :void ()
   (handler-case
       (when *on-ready-fn*
@@ -210,9 +273,13 @@
                                           (cffi:callback %list-range-begin-trampoline)
                                           (cffi:callback %timer-trampoline)
                                           (cffi:callback %dialog-trampoline))
-   'set-extra-callbacks))
+   'set-extra-callbacks)
+  (%check-ffi-status
+   (cl-gpui.ffi:%gpui-set-ime-query-callback (cffi:callback %ime-query-trampoline))
+   'set-ime-query-callback))
 
 (defun %reset-runtime-state ()
+  (%clear-drag-payloads)
   (bt:with-lock-held (*registry-lock*)
     (clrhash *views*)
     (clrhash *callbacks*)
@@ -523,12 +590,91 @@ ON-RESULT is called with the 0-based clicked button index, or NIL if dismissed/c
     (error 'gpui-not-running-error))
   (%read-owned-c-string (cl-gpui.ffi:%gpui-clipboard-read)))
 
-(defun clipboard-write (text)
-  "Write TEXT to the OS clipboard."
+(defun clipboard-write (text &key metadata)
+  "Write TEXT to the OS clipboard, optionally attaching a METADATA string."
   (unless (running-p)
     (error 'gpui-not-running-error))
-  (%check-ffi-status (cl-gpui.ffi:%gpui-clipboard-write (princ-to-string text)) 'clipboard-write)
+  (if metadata
+      (%check-ffi-status
+       (cl-gpui.ffi:%gpui-clipboard-write-with-metadata
+        (princ-to-string text) (princ-to-string metadata))
+       'clipboard-write)
+      (%check-ffi-status
+       (cl-gpui.ffi:%gpui-clipboard-write (princ-to-string text))
+       'clipboard-write))
   text)
+
+(defun clipboard-read-metadata ()
+  "Read the string metadata attached to the current OS clipboard text entry, or NIL."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%read-owned-c-string (cl-gpui.ffi:%gpui-clipboard-read-metadata)))
+
+(defun %encode-image-format (fmt)
+  (ecase fmt
+    (:png 0)
+    ((:jpeg :jpg) 1)
+    (:webp 2)
+    (:gif 3)
+    (:svg 4)
+    (:bmp 5)
+    ((:tiff :tif) 6)
+    (:ico 7)))
+
+(defun %decode-image-format (code)
+  (case code
+    (0 :png)
+    (1 :jpeg)
+    (2 :webp)
+    (3 :gif)
+    (4 :svg)
+    (5 :bmp)
+    (6 :tiff)
+    (7 :ico)
+    (otherwise :png)))
+
+(defun clipboard-write-image (octets &key (format :png))
+  "Write raw encoded image bytes OCTETS (default :PNG) to the OS clipboard."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((len (length octets)))
+    (when (zerop len)
+      (error 'gpui-error :message "clipboard-write-image: empty octet sequence"))
+    (cffi:with-foreign-object (buf :uint8 len)
+      (etypecase octets
+        ((simple-array (unsigned-byte 8) (*))
+         (dotimes (i len)
+           (setf (cffi:mem-aref buf :uint8 i) (aref octets i))))
+        (sequence
+         (let ((i 0))
+           (map nil (lambda (b)
+                      (setf (cffi:mem-aref buf :uint8 i) b)
+                      (incf i))
+                octets))))
+      (%check-ffi-status
+       (cl-gpui.ffi:%gpui-clipboard-write-image (%encode-image-format format) buf len)
+       'clipboard-write-image)))
+  t)
+
+(defun clipboard-read-image ()
+  "Read an image entry from the OS clipboard.
+Returns (values octets format-keyword) where OCTETS is an (unsigned-byte 8) vector,
+or (values NIL NIL) if no image is present."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (cffi:with-foreign-objects ((fmt :uint32) (len :size))
+    (setf (cffi:mem-ref fmt :uint32) 0
+          (cffi:mem-ref len :size) 0)
+    (let ((ptr (cl-gpui.ffi:%gpui-clipboard-read-image fmt len)))
+      (if (cffi:null-pointer-p ptr)
+          (values nil nil)
+          (let ((n (cffi:mem-ref len :size)))
+            (unwind-protect
+                 (let ((vec (make-array n :element-type '(unsigned-byte 8))))
+                   (dotimes (i n)
+                     (setf (aref vec i) (cffi:mem-aref ptr :uint8 i)))
+                   (values vec (%decode-image-format (cffi:mem-ref fmt :uint32))))
+              (cl-gpui.ffi:%gpui-bytes-free ptr n)))))))
 
 (defun primary-selection-read ()
   "Read plain text from the X11/Wayland primary selection, or return NIL.
