@@ -96,14 +96,23 @@ jobs:
           cargo build --lib
           cargo test
 
-      - name: Install SBCL via Homebrew
-        run: brew install sbcl
-
-      - name: Cache Quicklisp distribution
+      - name: Cache SBCL and Quicklisp (macOS Intel)
         uses: actions/cache@v4
         with:
-          path: ~/quicklisp
-          key: quicklisp-macos-intel-v1
+          path: |
+            ~/.local/sbcl
+            ~/quicklisp
+          key: sbcl-2.2.9-quicklisp-macos-intel-v1
+
+      - name: Install prebuilt SBCL (macOS x86_64)
+        run: |
+          if [ ! -x "$HOME/.local/sbcl/bin/sbcl" ]; then
+            curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.2.9/sbcl-2.2.9-x86-64-darwin-binary.tar.bz2 -o /tmp/sbcl.tar.bz2
+            tar -xjf /tmp/sbcl.tar.bz2 -C /tmp
+            (cd /tmp/sbcl-2.2.9-x86-64-darwin && INSTALL_ROOT="$HOME/.local/sbcl" sh install.sh)
+          fi
+          echo "$HOME/.local/sbcl/bin" >> "$GITHUB_PATH"
+          echo "SBCL_HOME=$HOME/.local/sbcl/lib/sbcl" >> "$GITHUB_ENV"
 
       - name: Bootstrap Quicklisp and Common Lisp dependencies
         run: |
