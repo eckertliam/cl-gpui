@@ -25,12 +25,12 @@ jobs:
             built_file: rust/target/x86_64-unknown-linux-gnu/release/libgpui_ffi.so
             asset_name: libgpui_ffi-linux-x86_64.so
           - label: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             built_file: rust/target/aarch64-apple-darwin/release/libgpui_ffi.dylib
             asset_name: libgpui_ffi-macos-arm64.dylib
           - label: macos-x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             built_file: rust/target/x86_64-apple-darwin/release/libgpui_ffi.dylib
             asset_name: libgpui_ffi-macos-x86_64.dylib

@@ -23,9 +23,8 @@
                    :initform nil
                    :reader gpui-library-searched-paths))
   (:report (lambda (condition stream)
-             (format stream "Could not locate libgpui_ffi shared library.~%Searched: ~{~A~^, ~}~%~
-                             Build it with `make build-rust` (or `cargo build` inside `rust/`), ~
-                             run `script/fetch-prebuilt.sh`, or set CL_GPUI_LIB_PATH."
+             (format stream
+                     "Could not locate libgpui_ffi shared library.~%Searched: ~{~A~^, ~}~%Build it with `make build-rust` (or `cargo build` inside `rust/`), run `script/fetch-prebuilt.sh`, or set CL_GPUI_LIB_PATH."
                      (gpui-library-searched-paths condition))))
   (:documentation "Signaled when libgpui_ffi cannot be located or loaded."))
 
@@ -33,9 +32,8 @@
   ((expected :initarg :expected :reader gpui-abi-expected)
    (actual :initarg :actual :reader gpui-abi-actual))
   (:report (lambda (condition stream)
-             (format stream "libgpui_ffi ABI version mismatch: cl-gpui expects ABI ~D, ~
-                             but loaded library reports ABI ~D.~%~
-                             Rebuild `rust/` with `make build-rust` or fetch matching prebuilt binaries."
+             (format stream
+                     "libgpui_ffi ABI version mismatch: cl-gpui expects ABI ~D, but loaded library reports ABI ~D.~%Rebuild `rust/` with `make build-rust` or fetch matching prebuilt binaries."
                      (gpui-abi-expected condition)
                      (gpui-abi-actual condition))))
   (:documentation "Signaled when the loaded libgpui_ffi binary ABI does not match cl-gpui."))

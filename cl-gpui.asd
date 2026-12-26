@@ -5,6 +5,7 @@
   :version "0.1.0"
   :homepage "https://github.com/eckertliam/cl-gpui"
   :source-control (:git "https://github.com/eckertliam/cl-gpui.git")
+  :encoding :utf-8
   :depends-on ("alexandria"
                "bordeaux-threads"
                "cffi")
@@ -32,6 +33,7 @@
   :author "Liam Eckert"
   :license "Apache-2.0"
   :version "0.1.0"
+  :encoding :utf-8
   :depends-on ("cl-gpui")
   :pathname "examples"
   :components ((:file "hello-world")
@@ -45,6 +47,7 @@
   :author "Liam Eckert"
   :license "Apache-2.0"
   :version "0.1.0"
+  :encoding :utf-8
   :depends-on ("cl-gpui"
                "fiveam")
   :serial t
