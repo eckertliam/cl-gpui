@@ -211,11 +211,15 @@ If an unhandled Common Lisp condition occurs inside `ui:render`, `cl-gpui` catch
 
 ### Option A: Prebuilt Native Library (No Rust Toolchain Needed)
 
-For tagged releases, fetch the prebuilt `libgpui_ffi` binary for your OS/architecture (with automatic SHA-256 verification) into `lib/`:
+Fetch the prebuilt `libgpui_ffi` binary matching `cl-gpui.asd`'s version (with automatic SHA-256 verification) into `lib/`, then run examples or Lisp tests directly without Cargo:
 
 ```sh
 ./script/fetch-prebuilt.sh        # or: make fetch-prebuilt
+make run-hello                    # uses lib/ without invoking Cargo
+make test-lisp                    # runs SBCL unit + headless tests against lib/
 ```
+
+Supported prebuilt targets: `linux-x86_64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64` (unsupported targets such as Linux/Windows ARM64 are rejected before downloading; build from source instead). Pass an explicit tag (`./script/fetch-prebuilt.sh v0.1.0` or `make fetch-prebuilt VERSION=latest`) to override the default matching tag.
 
 ### Option B: Build `libgpui_ffi` from Source
 
@@ -240,12 +244,14 @@ make build-rust
 # Run clippy, Rust unit tests, and Common Lisp unit + headless GPUI integration tests
 make test
 
-# Launch examples
+# Launch examples (uses lib/ if installed, or builds via Cargo if absent;
+# pass BUILD_RUST=1 to force a source build and run against rust/target/)
 make run-hello
 make run-counter
 make run-todo
 make run-showcase
 make run-desktop-demo
+make BUILD_RUST=1 run-hello
 ```
 
 ### Common Lisp Dependencies
