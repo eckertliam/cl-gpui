@@ -1,0 +1,43 @@
+(in-package #:cl-gpui)
+
+(define-condition gpui-error (error)
+  ((message :initarg :message
+            :initform "Unknown GPUI error"
+            :reader gpui-error-message))
+  (:report (lambda (condition stream)
+             (format stream "GPUI error: ~A" (gpui-error-message condition))))
+  (:documentation "Base condition for all errors signaled by cl-gpui."))
+
+(define-condition gpui-ffi-error (gpui-error)
+  ((operation :initarg :operation
+              :initform nil
+              :reader gpui-ffi-error-operation))
+  (:report (lambda (condition stream)
+             (format stream "GPUI FFI error~@[ in ~A~]: ~A"
+                     (gpui-ffi-error-operation condition)
+                     (gpui-error-message condition))))
+  (:documentation "Signaled when a call into libgpui_ffi fails."))
+
+(define-condition gpui-library-not-found (gpui-error)
+  ((searched-paths :initarg :searched-paths
+                   :initform nil
+                   :reader gpui-library-searched-paths))
+  (:report (lambda (condition stream)
+             (format stream "Could not locate libgpui_ffi shared library.~%Searched: ~{~A~^, ~}~%~
+                             Build it with `make build-rust` (or `cargo build` inside `rust/`), ~
+                             or set CL_GPUI_LIB_PATH."
+                     (gpui-library-searched-paths condition))))
+  (:documentation "Signaled when libgpui_ffi cannot be located or loaded."))
+
+(define-condition gpui-not-running-error (gpui-error)
+  ()
+  (:default-initargs :message "GPUI application is not currently running.")
+  (:documentation "Signaled when an operation requires an active GPUI application loop."))
+
+(defun %check-ffi-status (status operation)
+  (unless (zerop status)
+    (let ((err (cl-gpui.ffi:%gpui-last-error)))
+      (error 'gpui-ffi-error
+             :operation operation
+             :message (or err (format nil "returned status ~D" status)))))
+  status)

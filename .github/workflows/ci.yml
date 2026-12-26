@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Rust & SBCL Headless Tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system, GPUI, and Common Lisp dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config \
+            sbcl \
+            cl-cffi \
+            cl-alexandria \
+            cl-bordeaux-threads \
+            cl-fiveam
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Build gpui-ffi shared library and run Rust checks
+        working-directory: rust
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo build --lib
+          cargo test
+
+      - name: Run Common Lisp unit and headless GPUI integration tests
+        run: |
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+            --eval '(asdf:load-system "cl-gpui/examples")' \
+            --eval '(asdf:test-system "cl-gpui")'

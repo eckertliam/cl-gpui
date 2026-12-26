@@ -1,0 +1,24 @@
+# Rust build artifacts
+/rust/target/
+rust/Cargo.lock
+
+# Common Lisp compiled artifacts
+*.fasl
+*.lx64fsl
+*.dx64fsl
+*.dfsl
+*.ufsl
+*.fsl
+*.x86f
+*.sparcf
+*.abcl
+*.lib
+*.lisp-temp
+
+# Editor / OS
+.DS_Store
+*~
+\#*\#
+.#*
+.vscode/
+.idea/
