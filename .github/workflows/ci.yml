@@ -75,7 +75,7 @@ jobs:
 
   test-macos:
     name: Rust & SBCL Headless Tests (macOS)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/quicklisp
-          key: quicklisp-macos-v1
+          key: quicklisp-macos-intel-v1
 
       - name: Bootstrap Quicklisp and Common Lisp dependencies
         run: |
