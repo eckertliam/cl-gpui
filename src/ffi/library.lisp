@@ -73,13 +73,17 @@ If PATH is provided, load directly from PATH; otherwise search CL_GPUI_LIB_PATH,
     (handler-case
         (progn
           (if resolved
-              (cffi:load-foreign-library resolved)
+              (cffi:load-foreign-library
+               (if (pathnamep resolved)
+                   (uiop:native-namestring resolved)
+                   resolved))
               (cffi:use-foreign-library libgpui-ffi))
           (%verify-abi-version)
           (setf *library-loaded-p* t)
           t)
-      (cffi:load-foreign-library-error ()
+      (cffi:load-foreign-library-error (err)
         (error 'cl-gpui:gpui-library-not-found
                :searched-paths (if path
                                    (list path)
-                                   (%candidate-library-paths)))))))
+                                   (%candidate-library-paths))
+               :cause (princ-to-string err))))))

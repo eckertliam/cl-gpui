@@ -21,11 +21,15 @@
 (define-condition gpui-library-not-found (gpui-error)
   ((searched-paths :initarg :searched-paths
                    :initform nil
-                   :reader gpui-library-searched-paths))
+                   :reader gpui-library-searched-paths)
+   (cause :initarg :cause
+          :initform nil
+          :reader gpui-library-load-cause))
   (:report (lambda (condition stream)
              (format stream
-                     "Could not locate libgpui_ffi shared library.~%Searched: ~{~A~^, ~}~%Build it with `make build-rust` (or `cargo build` inside `rust/`), run `script/fetch-prebuilt.sh`, or set CL_GPUI_LIB_PATH."
-                     (gpui-library-searched-paths condition))))
+                     "Could not locate or load libgpui_ffi shared library.~%Searched: ~{~A~^, ~}~%~@[Underlying error: ~A~%~]Build it with `make build-rust` (or `cargo build` inside `rust/`), run `script/fetch-prebuilt.sh`, or set CL_GPUI_LIB_PATH."
+                     (gpui-library-searched-paths condition)
+                     (gpui-library-load-cause condition))))
   (:documentation "Signaled when libgpui_ffi cannot be located or loaded."))
 
 (define-condition gpui-abi-mismatch (gpui-error)
