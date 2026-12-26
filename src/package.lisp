@@ -424,4 +424,23 @@
    #:dispatch-scroll
    #:dispatch-key
    #:dispatch-key-up
-   #:dispatch-text-input))
+   #:dispatch-text-input
+
+   ;; Reusable Components
+   #:text-input
+   #:make-text-input
+   #:text-input-value
+   #:text-input-placeholder
+   #:text-input-cursor
+   #:text-input-selection
+   #:text-input-selected-text
+   #:text-input-marked-range
+   #:text-input-marked-text
+   #:text-input-focused-p
+   #:text-input-on-change
+   #:text-input-on-submit
+   #:text-input-insert
+   #:text-input-select-all
+   #:text-input-clear
+   #:on-change
+   #:on-submit))

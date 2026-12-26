@@ -733,3 +733,90 @@
     (is (eql 1 a-after))
     (is (eql 1 b-after))
     (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 14. Reusable Single-Line TEXT-INPUT View & Todo Integration
+;;; ---------------------------------------------------------------------------
+
+(ui:defview text-input-host-view ()
+  ((input :initarg :input :accessor tih-input :reactive nil)
+   (rendered-p :initform nil :accessor tih-rendered-p :reactive nil)))
+
+(defmethod ui:render ((view text-input-host-view))
+  (setf (tih-rendered-p view) t)
+  (ui:vstack (:size :full :bg :slate-950 :p 16 :gap 12)
+    (ui:mount (tih-input view) :w :full)))
+
+(test headless-text-input-focus-edit-ime-and-submit
+  (let* ((changes nil)
+         (submitted nil)
+         (input (ui:make-text-input
+                 :id "headless-input"
+                 :placeholder "Enter task"
+                 :on-change (lambda (v) (push v changes))
+                 :on-submit (lambda (v) (push v submitted))))
+         (host (make-instance 'text-input-host-view :input input))
+         (probe-summary nil)
+         (focused-p nil)
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (let ((win (ui:open-window host :title "Text Input Headless" :width 420 :height 180)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda ()
+                                               (and (tih-rendered-p host)
+                                                    (ui:view-mounted-p input)))
+                                             :timeout 4.0)
+                             (ui:focus-view win input)
+                             (sleep 0.05)
+                             (setf focused-p (ui:view-focused-p win input))
+                             ;; Unicode text input via EntityInputHandler
+                             (ui:dispatch-text-input win input "Buy λ-milk")
+                             (wait-until (lambda () (string= "Buy λ-milk" (ui:text-input-value input)))
+                                         :timeout 4.0)
+                             ;; Select last 4 chars ("milk") with Shift+Left and replace via IME commit
+                             (dotimes (i 4)
+                               (ui:dispatch-key win "left" :modifiers '(:shift)))
+                             (sleep 0.05)
+                             (setf probe-summary
+                                   (cl-gpui::%read-owned-c-string
+                                    (cl-gpui.ffi:%gpui-window-probe-ime-queries
+                                     (ui:window-id win)
+                                     (ui:view-id input))))
+                             (ui:dispatch-text-input win input "coffee")
+                             (wait-until (lambda () (string= "Buy λ-coffee" (ui:text-input-value input)))
+                                         :timeout 4.0)
+                             ;; Submit via Enter
+                             (ui:dispatch-key win "enter")
+                             (wait-until (lambda () (not (null submitted))) :timeout 4.0))
+                        (ui:quit)))
+                    :name "text-input-headless-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is-true focused-p)
+    (is (string= "Buy λ-coffee" (ui:text-input-value input)))
+    (is (member "Buy λ-milk" changes :test #'string=))
+    (is (equal '("Buy λ-coffee") submitted))
+    (is (stringp probe-summary))
+    (is (search "sel=Some((6, 10, true))" probe-summary))
+    (is (null ui:*last-callback-error*)))
+
+  ;; Also verify todo-app uses text-input when cl-gpui/examples is loaded
+  (when (find-package :cl-gpui/examples/todo)
+    (let* ((todo-pkg (find-package :cl-gpui/examples/todo))
+           (app (make-instance (find-symbol "TODO-APP" todo-pkg)))
+           (inp (funcall (find-symbol "TODO-INPUT" todo-pkg) app)))
+      (is (typep inp 'ui:text-input))
+      (ui:on-text-input inp "  Ship text-input PR  ")
+      (let ((cl-gpui::*current-event-actions* (list 0)))
+        (cl-gpui::%handle-text-input-key-down
+         inp (cl-gpui::make-event :kind :key-down :key "enter")))
+      (let ((items (funcall (find-symbol "TODO-ITEMS" todo-pkg) app)))
+        (is (= 1 (length items)))
+        (is (string= "Ship text-input PR"
+                     (funcall (find-symbol "TODO-ITEM-TITLE" todo-pkg) (first items))))
+        (is (string= "" (ui:text-input-value inp)))))))

@@ -246,3 +246,30 @@ For automated integration tests inside `(run-headless ...)`:
 - `(dispatch-key window-or-id key &key modifiers)`
 - `(dispatch-key-up window-or-id key &key modifiers)`
 - `(dispatch-text-input window-or-id view text)`
+
+---
+
+## 11. Reusable Components
+
+### Single-Line Text Input (`text-input`)
+
+`text-input` is a reusable CLOS `view` subclass for single-line editable text. Embed it inside any parent view with `(mount input ...)`.
+
+- `(make-text-input &key id value placeholder on-change on-submit font-size font-family height padding-x bg color placeholder-color border-color focus-border-color selection-color caret-color rounded)`
+- Accessors & queries:
+  - `(text-input-value input)` / `(setf (text-input-value input) string)` — current single-line value (CR/LF stripped)
+  - `(text-input-placeholder input)` / `(setf (text-input-placeholder input) string)`
+  - `(text-input-cursor input)` — current Lisp character offset
+  - `(text-input-selection input)` → `(values start end)` or `nil`
+  - `(text-input-selected-text input)` → selected substring or `""`
+  - `(text-input-marked-range input)` → `(start . end)` or `nil` (active IME composition range)
+  - `(text-input-marked-text input)` → active composing substring or `""`
+  - `(text-input-focused-p input)` → boolean
+- Programmatic editing:
+  - `(text-input-insert input string)` — insert or replace active selection / marked range (fires `on-change`)
+  - `(text-input-select-all input)`
+  - `(text-input-clear input)`
+- Events (slot callbacks `:on-change` / `:on-submit` or CLOS methods):
+  - `(on-change input value)` — invoked when user edits change the value
+  - `(on-submit input value)` — invoked on Enter/Return (when not committing an active IME composition)
+- Built-in interactions: click/drag/double-click/triple-click selection, keyboard cursor & word navigation (`Left`/`Right`/`Home`/`End` + `Shift` selection), `Backspace`/`Delete` (character, word, selection), clipboard shortcuts (`Cmd`/`Ctrl` + `A`/`C`/`X`/`V`), Unicode input, and bidirectional OS IME composition.

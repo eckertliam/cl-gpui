@@ -269,3 +269,119 @@
       (setf (uiop:getenv "CL_GPUI_LIB_PATH") (or orig-env ""))
       (ignore-errors (uiop:delete-file-if-exists lib-file))
       (ignore-errors (uiop:delete-empty-directory tmp-dir)))))
+
+(test utf16-offset-conversions
+  (let ((s (format nil "a~C~Cb" (code-char #x03BB) (code-char #x1F600))))
+    ;; a (1) + λ (1) + 😀 (2) + b (1) = 5 UTF-16 code units, 4 Lisp chars
+    (is (= 4 (length s)))
+    (is (= 5 (cl-gpui::%string-utf16-length s)))
+    (is (= 0 (cl-gpui::%char-index-to-utf16-index s 0)))
+    (is (= 1 (cl-gpui::%char-index-to-utf16-index s 1)))
+    (is (= 2 (cl-gpui::%char-index-to-utf16-index s 2)))
+    (is (= 4 (cl-gpui::%char-index-to-utf16-index s 3)))
+    (is (= 5 (cl-gpui::%char-index-to-utf16-index s 4)))
+    (is (= 0 (cl-gpui::%utf16-index-to-char-index s 0)))
+    (is (= 2 (cl-gpui::%utf16-index-to-char-index s 2)))
+    (is (= 3 (cl-gpui::%utf16-index-to-char-index s 4)))
+    (is (= 4 (cl-gpui::%utf16-index-to-char-index s 5)))))
+
+(defun %make-key-ev (key &key modifiers)
+  (cl-gpui::make-event :kind :key-down :key key :modifiers modifiers))
+
+(defun %send-key (input key &key modifiers)
+  (let ((cl-gpui::*current-event-actions* (list 0)))
+    (cl-gpui::%handle-text-input-key-down input (%make-key-ev key :modifiers modifiers))))
+
+(test text-input-editing-selection-clipboard-and-ime
+  (let* ((changes nil)
+         (submits nil)
+         (clip-buf "")
+         (cl-gpui::*text-input-clipboard-reader* (lambda () clip-buf))
+         (cl-gpui::*text-input-clipboard-writer* (lambda (s) (setf clip-buf s)))
+         (shortcut-mod #+darwin '(:platform) #-darwin '(:control))
+         (input (ui:make-text-input
+                 :value (format nil "hello~%world")
+                 :placeholder "Type here"
+                 :on-change (lambda (v) (push v changes))
+                 :on-submit (lambda (v) (push v submits)))))
+    ;; Single-line sanitization on init + cursor at end
+    (is (string= "helloworld" (ui:text-input-value input)))
+    (is (= 10 (ui:text-input-cursor input)))
+    (is (null (ui:text-input-selection input)))
+
+    ;; Focus & blur
+    (ui:on-focus input)
+    (is-true (ui:text-input-focused-p input))
+    (is (typep (ui:render input) 'ui:div-node))
+
+    ;; Cursor movement + insertion
+    (is-true (%send-key input "home"))
+    (is (= 0 (ui:text-input-cursor input)))
+    (dotimes (i 5) (%send-key input "right"))
+    (is (= 5 (ui:text-input-cursor input)))
+    (ui:on-text-input input " ")
+    (is (string= "hello world" (ui:text-input-value input)))
+    (is (= 6 (ui:text-input-cursor input)))
+    (is (string= "hello world" (first changes)))
+
+    ;; Word movement + Shift selection + Copy / Cut / Paste
+    (is-true (%send-key input "right" :modifiers '(:alt :shift)))
+    (is (string= "world" (ui:text-input-selected-text input)))
+    (is-true (%send-key input "c" :modifiers shortcut-mod))
+    (is (string= "world" clip-buf))
+    (is-true (%send-key input "x" :modifiers shortcut-mod))
+    (is (string= "hello " (ui:text-input-value input)))
+    (is (string= "" (ui:text-input-selected-text input)))
+    (setf clip-buf (format nil "GPUI~%λ"))
+    (is-true (%send-key input "v" :modifiers shortcut-mod))
+    (is (string= "hello GPUIλ" (ui:text-input-value input)))
+
+    ;; Select all + backspace deletion
+    (is-true (%send-key input "a" :modifiers shortcut-mod))
+    (is (string= "hello GPUIλ" (ui:text-input-selected-text input)))
+    (is-true (%send-key input "backspace"))
+    (is (string= "" (ui:text-input-value input)))
+
+    ;; Printable keys return NIL so GPUI forwards them to EntityInputHandler
+    (is-false (%send-key input "a"))
+
+    ;; Unicode (including astral emoji = 2 UTF-16 units) + IME composition lifecycle
+    (let ((emoji (string (code-char #x1F600))))
+      (ui:on-text-input input (concatenate 'string "a" emoji))
+      (is (string= (concatenate 'string "a" emoji) (ui:text-input-value input)))
+      ;; UTF-16 cursor is at 3 (1 for 'a' + 2 for emoji)
+      (multiple-value-bind (s e rev) (ui:selected-text-range input)
+        (is (= 3 s))
+        (is (= 3 e))
+        (is-false rev))
+      ;; Begin IME composition ("にほん")
+      (ui:on-text-mark input "にほん")
+      (is (string= "にほん" (ui:text-input-marked-text input)))
+      (multiple-value-bind (ms me) (ui:marked-text-range input)
+        (is (= 3 ms))
+        (is (= 6 me)))
+      (multiple-value-bind (txt adj-s adj-e) (ui:text-for-range input 3 6)
+        (is (string= "にほん" txt))
+        (is (= 3 adj-s))
+        (is (= 6 adj-e)))
+      ;; Render with active marked-range builds underline runs without error
+      (is (typep (ui:render input) 'ui:div-node))
+      ;; Commit IME text ("日本") replaces marked range rather than appending
+      (ui:on-text-input input "日本")
+      (is (null (ui:text-input-marked-range input)))
+      (is (string= (concatenate 'string "a" emoji "日本") (ui:text-input-value input)))
+      ;; Escape cancels active composition
+      (ui:on-text-mark input "かな")
+      (is (string= "かな" (ui:text-input-marked-text input)))
+      (is-true (%send-key input "escape"))
+      (is (null (ui:text-input-marked-range input)))
+      (is (string= (concatenate 'string "a" emoji "日本") (ui:text-input-value input))))
+
+    ;; Enter submits current value
+    (is-true (%send-key input "enter"))
+    (is (= 1 (length submits)))
+    (is (string= (ui:text-input-value input) (first submits)))
+
+    ;; Blur clears focus
+    (ui:on-blur input)
+    (is-false (ui:text-input-focused-p input))))
