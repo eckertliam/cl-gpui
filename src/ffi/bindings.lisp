@@ -15,6 +15,7 @@
 (defconstant +event-text-input+ 13)
 (defconstant +event-text-mark+ 14)
 (defconstant +event-appearance-changed+ 15)
+(defconstant +event-file-drop+ 16)
 
 (defconstant +mod-shift+ 1)
 (defconstant +mod-control+ 2)
@@ -63,6 +64,7 @@
 ;; Diagnostics & runtime
 
 (cffi:defcfun ("gpui_version" %gpui-version) :string)
+(cffi:defcfun ("gpui_abi_version" %gpui-abi-version) :uint32)
 (cffi:defcfun ("gpui_last_error" %gpui-last-error) :string)
 (cffi:defcfun ("gpui_string_free" %gpui-string-free) :void (s :pointer))
 
@@ -75,13 +77,68 @@
 
 (cffi:defcfun ("gpui_set_extra_callbacks" %gpui-set-extra-callbacks) :int32
   (list-item-cb :pointer)
-  (timer-cb :pointer))
+  (list-range-begin-cb :pointer)
+  (timer-cb :pointer)
+  (dialog-cb :pointer))
 
 (cffi:defcfun ("gpui_app_run" %gpui-app-run) :int32
   (headless :bool)
   (on-ready :pointer))
 
 (cffi:defcfun ("gpui_app_quit" %gpui-app-quit) :int32)
+
+;; Fonts, menus & native dialogs
+
+(cffi:defcfun ("gpui_add_font_bytes" %gpui-add-font-bytes) :int32
+  (data :pointer)
+  (len :size))
+
+(cffi:defcfun ("gpui_load_font_file" %gpui-load-font-file) :int32
+  (path :string))
+
+(cffi:defcfun ("gpui_menu_new" %gpui-menu-new) :pointer
+  (name :string))
+
+(cffi:defcfun ("gpui_menu_add_action" %gpui-menu-add-action) :void
+  (menu :pointer)
+  (name :string)
+  (action-id :uint64)
+  (checked :bool)
+  (disabled :bool))
+
+(cffi:defcfun ("gpui_menu_add_separator" %gpui-menu-add-separator) :void
+  (menu :pointer))
+
+(cffi:defcfun ("gpui_menu_add_submenu" %gpui-menu-add-submenu) :void
+  (parent :pointer)
+  (submenu :pointer))
+
+(cffi:defcfun ("gpui_menu_free" %gpui-menu-free) :void
+  (menu :pointer))
+
+(cffi:defcfun ("gpui_app_set_menus" %gpui-app-set-menus) :int32
+  (menus :pointer)
+  (count :size))
+
+(cffi:defcfun ("gpui_prompt_open_paths" %gpui-prompt-open-paths) :int32
+  (request-id :uint64)
+  (files :bool)
+  (directories :bool)
+  (multiple :bool)
+  (prompt :pointer))
+
+(cffi:defcfun ("gpui_prompt_save_path" %gpui-prompt-save-path) :int32
+  (request-id :uint64)
+  (directory :string)
+  (suggested-name :pointer))
+
+(cffi:defcfun ("gpui_window_prompt" %gpui-window-prompt) :int32
+  (window-id :uint64)
+  (request-id :uint64)
+  (level :uint32)
+  (message :string)
+  (detail :pointer)
+  (buttons-newline-sep :string))
 
 ;; Windows & URLs
 
@@ -95,6 +152,11 @@
 (cffi:defcfun ("gpui_window_set_title" %gpui-window-set-title) :int32
   (window-id :uint64)
   (title :string))
+
+(cffi:defcfun ("gpui_window_set_observers" %gpui-window-set-observers) :int32
+  (window-id :uint64)
+  (on-appearance-cb :uint64)
+  (on-bounds-cb :uint64))
 
 (cffi:defcfun ("gpui_window_toggle_fullscreen" %gpui-window-toggle-fullscreen) :int32
   (window-id :uint64))
@@ -547,6 +609,20 @@
   (b :float)
   (a :float))
 
+(cffi:defcfun ("gpui_node_bg_gradient" %gpui-node-bg-gradient) :void
+  (node :pointer)
+  (angle :float)
+  (from-r :float)
+  (from-g :float)
+  (from-b :float)
+  (from-a :float)
+  (from-pct :float)
+  (to-r :float)
+  (to-g :float)
+  (to-b :float)
+  (to-a :float)
+  (to-pct :float))
+
 (cffi:defcfun ("gpui_node_text_color" %gpui-node-text-color) :void
   (node :pointer)
   (r :float)
@@ -703,5 +779,9 @@
   (callback-id :uint64))
 
 (cffi:defcfun ("gpui_node_on_bounds" %gpui-node-on-bounds) :void
+  (node :pointer)
+  (callback-id :uint64))
+
+(cffi:defcfun ("gpui_node_on_file_drop" %gpui-node-on-file-drop) :void
   (node :pointer)
   (callback-id :uint64))

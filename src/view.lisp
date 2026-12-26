@@ -13,6 +13,7 @@
 
 (defvar *list-callbacks* (make-hash-table :test 'eql))
 (defvar *next-list-callback-id* 0)
+(defvar *list-row-callbacks* (make-hash-table :test 'eql))
 
 (defvar *batching-updates-p* nil)
 (defvar *batched-views* nil)
@@ -38,11 +39,12 @@
                       :documentation "Per-frame uniform-list item callback IDs.")
    (persistent-callback-ids :initform nil
                             :accessor %view-persistent-callback-ids
-                            :documentation "Long-lived callback IDs (focus, blur, IME) freed on unmount."))
+                            :documentation "Long-lived callback IDs (focus, blur, IME, window observers) freed on unmount."))
   (:documentation "Base CLOS class for GPUI views.
 Subclasses implement RENDER and optionally ON-MOUNT, ON-UNMOUNT, ON-FOCUS, ON-BLUR,
-ON-TEXT-INPUT, and ON-TEXT-MARK. Any VIEW instance can be mounted either as a window
-root via OPEN-WINDOW or embedded directly as a child inside another view's element tree."))
+ON-TEXT-INPUT, ON-TEXT-MARK, ON-APPEARANCE-CHANGE, and ON-WINDOW-RESIZE. Any VIEW
+instance can be mounted either as a window root via OPEN-WINDOW or embedded directly
+as a child inside another view's element tree."))
 
 (defgeneric render (view)
   (:documentation "Return the element tree (DIV-NODE, CANVAS-NODE, STYLED-TEXT-NODE, etc.) for VIEW."))
@@ -90,6 +92,20 @@ root via OPEN-WINDOW or embedded directly as a child inside another view's eleme
   (declare (ignore text range-start range-end))
   nil)
 
+(defgeneric on-appearance-change (view appearance)
+  (:documentation "Called on a window's root VIEW when the OS light/dark APPEARANCE changes."))
+
+(defmethod on-appearance-change ((view view) appearance)
+  (declare (ignore appearance))
+  nil)
+
+(defgeneric on-window-resize (view width height)
+  (:documentation "Called on a window's root VIEW when the window's logical bounds change."))
+
+(defmethod on-window-resize ((view view) width height)
+  (declare (ignore width height))
+  nil)
+
 (defun %register-view (view)
   (bt:with-lock-held (*registry-lock*)
     (or (%view-id view)
@@ -130,12 +146,23 @@ root via OPEN-WINDOW or embedded directly as a child inside another view's eleme
       (on-mount child-view (and window-id (find-window window-id))))
     view-id))
 
+(defun %clear-list-row-callbacks-unlocked (list-cb-id)
+  (dolist (cb-id (gethash list-cb-id *list-row-callbacks*))
+    (remhash cb-id *callbacks*))
+  (remhash list-cb-id *list-row-callbacks*))
+
+(defun %clear-list-row-callbacks (list-cb-id)
+  "Free event callbacks allocated during the previous visible range render of LIST-CB-ID."
+  (bt:with-lock-held (*registry-lock*)
+    (%clear-list-row-callbacks-unlocked list-cb-id)))
+
 (defun %clear-view-callbacks (view)
   (bt:with-lock-held (*registry-lock*)
     (dolist (cb-id (%view-callback-ids view))
       (remhash cb-id *callbacks*))
     (setf (%view-callback-ids view) nil)
     (dolist (lcb-id (%view-list-callback-ids view))
+      (%clear-list-row-callbacks-unlocked lcb-id)
       (remhash lcb-id *list-callbacks*))
     (setf (%view-list-callback-ids view) nil)))
 
@@ -151,6 +178,15 @@ root via OPEN-WINDOW or embedded directly as a child inside another view's eleme
     (let ((cb-id (incf *next-callback-id*)))
       (setf (gethash cb-id *callbacks*) (cons view fn))
       (push cb-id (%view-callback-ids view))
+      cb-id)))
+
+(defun %register-list-row-callback (list-cb-id view fn)
+  "Register an event callback owned by the current visible range of LIST-CB-ID."
+  (check-type fn function)
+  (bt:with-lock-held (*registry-lock*)
+    (let ((cb-id (incf *next-callback-id*)))
+      (setf (gethash cb-id *callbacks*) (cons view fn))
+      (push cb-id (gethash list-cb-id *list-row-callbacks*))
       cb-id)))
 
 (defun %register-list-callback (view fn)

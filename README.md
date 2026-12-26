@@ -2,7 +2,9 @@
 
 Idiomatic Common Lisp bindings for **[GPUI](https://gpui.rs/)** — Zed's GPU-accelerated, hybrid immediate- and retained-mode UI framework written in Rust.
 
-`cl-gpui` pairs a panic-safe Rust C-ABI bridge (`gpui-ffi`) with a layered Common Lisp API built around **CFFI**, **CLOS reactive views (`defview`)** with nested sub-view mounting, a **declarative S-expression UI DSL**, a **batched 2D GPU canvas**, **multi-span styled text & shaping/hit-testing**, **virtualized lists**, **anchored overlays**, **OS IME / clipboard / timers**, and **SLIME/SLY REPL live-reloading**.
+`cl-gpui` pairs a panic-safe Rust C-ABI bridge (`gpui-ffi`) with a layered Common Lisp API built around **CFFI**, **CLOS reactive views (`defview`)** with nested cached sub-views, a **declarative S-expression UI DSL**, a **batched 2D GPU canvas**, **multi-span styled text & shaping/hit-testing**, **virtualized lists**, **anchored overlays**, **native menus / file & alert dialogs / custom fonts / external file drops / linear gradients**, **OS IME / clipboard / timers**, and **SLIME/SLY REPL live-reloading**.
+
+📖 **[Full API Reference](docs/API.md)** · 📋 **[Changelog](CHANGELOG.md)** · 🤝 **[Contributing](CONTRIBUTING.md)**
 
 ---
 
@@ -13,14 +15,17 @@ Idiomatic Common Lisp bindings for **[GPUI](https://gpui.rs/)** — Zed's GPU-ac
 │  Idiomatic Common Lisp (src/)                                      │
 │   • defview (CLOS + auto-notify reactive slots + nested views)     │
 │   • S-expr DSL: div, vstack, hstack, button, styled-text, canvas,  │
-│     uniform-list, anchored, img, svg, text, spacer                 │
+│     uniform-list, anchored, img, svg, text, spacer, linear-gradient│
 │   • UTF-8-aware text shaping, measurement & x <-> char hit-testing │
+│   • Native menus, file/save/alert dialogs, custom fonts, file drop │
 │   • Full input events, capture phase, stop-propagation, OS IME     │
-│   • Clipboard, timers (after / every), window queries & controls   │
+│   • Clipboard, timers (after / every), live window observers       │
 │   • Thread-safe REPL dispatch & live-reload (refresh-all)          │
 ├────────────────────────────────────────────────────────────────────┤
 │  Low-Level CFFI Layer (src/ffi/library.lisp, src/ffi/bindings.lisp)│
 │   • Pure scalar + pointer C ABI (no cffi-libffi required)          │
+│   • Automatic ABI version handshake (gpui-abi-mismatch guard)      │
+│   • Hardware FP trap masking around GPU drivers (SBCL / ECL)       │
 │   • Automatic unwind-protect cleanup of partial element subtrees   │
 ├────────────────────────────────────────────────────────────────────┤
 │  Rust C-ABI Bridge (rust/ — libgpui_ffi.{so,dylib,dll})            │
@@ -48,7 +53,7 @@ Idiomatic Common Lisp bindings for **[GPUI](https://gpui.rs/)** — Zed's GPU-ac
 
 (defmethod ui:render ((v counter))
   (ui:vstack (:size :full
-              :bg :slate-900
+              :bg (ui:linear-gradient 180 :slate-900 :slate-950)
               :color :white
               :justify :center
               :items :center
@@ -79,9 +84,9 @@ Mutating `(incf (counter-count v))` automatically invokes `(ui:notify v)` via th
 
 ---
 
-## Nested Views, Focus & IME
+## Nested Views, Focus, IME & Live Window Observers
 
-Any CLOS `view` instance can be embedded directly inside another view's render tree. Each embedded view gets its own GPUI `Entity<LispView>`, independent dirty-tracking boundary, `FocusHandle`, and lifecycle hooks (`on-mount`, `on-unmount`, `on-focus`, `on-blur`, `on-text-input`, `on-text-mark`):
+Any CLOS `view` instance can be embedded directly inside another view's render tree. Each embedded view gets its own GPUI `Entity<LispView>`, independent dirty-tracking boundary, `FocusHandle`, and lifecycle hooks (`on-mount`, `on-unmount`, `on-focus`, `on-blur`, `on-text-input`, `on-text-mark`, plus `on-appearance-change` and `on-window-resize` on window roots):
 
 ```lisp
 (defmethod ui:render ((app split-app))
@@ -90,11 +95,54 @@ Any CLOS `view` instance can be embedded directly inside another view's render t
     (ui:mount (app-left-pane app) :flex-1 t :h :full)
     (ui:mount (app-right-pane app) :flex-1 t :h :full)))
 
-;; Programmatic focus & OS IME support:
+(defmethod ui:on-appearance-change ((app split-app) appearance)
+  ;; Automatically called when the OS switches light/dark mode
+  (setf (app-theme app) appearance))
+
+;; Programmatic focus & OS IME support (safe before or after mounting):
 (ui:focus-view win (app-right-pane app))
 (ui:view-focused-p win (app-right-pane app))
 (ui:enable-text-input (app-right-pane app) :enabled t)
 (ui:set-ime-cursor-bounds (app-right-pane app) cursor-x cursor-y 2 18)
+```
+
+---
+
+## Native Menus, Custom Fonts, Dialogs & File Drop
+
+```lisp
+;; Load custom TTF/OTF fonts at startup:
+(ui:load-font-file #P"/path/to/JetBrainsMono-Regular.ttf")
+
+;; Install native OS menu bar (reusable Lisp action closures):
+(ui:set-menus
+ (ui:menu "File"
+   (ui:menu-item "Open..."
+     (lambda ()
+       (ui:prompt-open-paths :files t :multiple t :prompt "Open files"
+                             :on-result (lambda (paths)
+                                          (when paths (open-files paths))))))
+   (ui:menu-item "Save As..."
+     (lambda ()
+       (ui:prompt-save-path (user-homedir-pathname) :suggested-name "untitled.txt"
+                            :on-result (lambda (path)
+                                         (when path (save-file path))))))
+   (ui:menu-separator)
+   (ui:menu-item "Quit" #'ui:quit)))
+
+;; Native modal alert dialog:
+(ui:prompt-alert win "Unsaved changes"
+                 :level :warning
+                 :detail "Save changes before closing?"
+                 :buttons '("Save" "Discard" "Cancel")
+                 :on-result (lambda (idx) ...))
+
+;; External OS file drag-and-drop on any container:
+(ui:div (:size :full
+         :on-file-drop (lambda (ev)
+                         (dolist (path (ui:event-paths ev))
+                           (format t "~&Dropped: ~A~%" path))))
+  "Drop files here")
 ```
 
 ---
@@ -159,9 +207,17 @@ If an unhandled Common Lisp condition occurs inside `ui:render`, `cl-gpui` catch
 
 ---
 
-## Prerequisites & Building
+## Installation & Building
 
-### 1. Rust & Platform System Dependencies
+### Option A: Prebuilt Native Library (No Rust Toolchain Needed)
+
+For tagged releases, fetch the prebuilt `libgpui_ffi` binary for your OS/architecture (with automatic SHA-256 verification) into `lib/`:
+
+```sh
+./script/fetch-prebuilt.sh        # or: make fetch-prebuilt
+```
+
+### Option B: Build `libgpui_ffi` from Source
 
 Install Rust (`stable`) and GPUI's platform libraries:
 
@@ -175,15 +231,7 @@ Install Rust (`stable`) and GPUI's platform libraries:
   ```
 - **Windows:** Visual Studio Build Tools with C++ & Windows SDK.
 
-### 2. Common Lisp Dependencies
-
-`cl-gpui` uses ASDF and requires only three widely available libraries (via Quicklisp, Ultralisp, ocicl, or OS packages):
-- `cffi` (core only — `cffi-libffi` is **not** required)
-- `alexandria`
-- `bordeaux-threads`
-- `fiveam` (for running tests)
-
-### 3. Build & Run
+Then build and test:
 
 ```sh
 # Build libgpui_ffi (debug by default; pass PROFILE=release for optimized builds)
@@ -199,43 +247,33 @@ make run-todo
 make run-showcase
 ```
 
+### Common Lisp Dependencies
+
+`cl-gpui` uses ASDF and requires only three widely available libraries (via Quicklisp, Ultralisp, ocicl, or OS packages):
+- `cffi` (core only — `cffi-libffi` is **not** required)
+- `alexandria`
+- `bordeaux-threads`
+- `fiveam` (for running tests)
+
+### Shared Library Search Order & ABI Verification
+
 `cl-gpui` searches for `libgpui_ffi.{so,dylib,dll}` in:
 1. `CL_GPUI_LIB_PATH` environment variable (file or directory)
-2. `rust/target/release/`
-3. `rust/target/debug/`
-4. Standard system library search paths
+2. `<repo>/lib/` (destination of `script/fetch-prebuilt.sh`)
+3. `<repo>/rust/target/release/`
+4. `<repo>/rust/target/debug/`
+5. Standard system library search paths
+
+On load, `load-gpui-library` verifies `gpui_abi_version()` against `cl-gpui.ffi:+expected-abi-version+` and signals `ui:gpui-abi-mismatch` if the native library is out of sync with the Lisp bindings.
 
 ---
 
-## API Quick Reference
+## Versioning & GPUI Compatibility
 
-### Elements
-| Form | Description |
-|------|-------------|
-| `(ui:div (:prop val ...) children...)` | Styled flex/grid container (`gpui::Div` / `Stateful<Div>`) |
-| `(ui:vstack (:prop val ...) children...)` | Vertical flex container (`:flex :col`) |
-| `(ui:hstack (:prop val ...) children...)` | Horizontal flex container (`:flex :row`) |
-| `(ui:button (:prop val ...) children...)` | Interactive styled button with hover/active defaults |
-| `(ui:text fmt &rest args)` | Plain text node (`format`-style when `args` given) |
-| `(ui:styled-text str :runs ... :color ... :font-family ...)` | Multi-span styled text (`ui:text-run` with fg, bg, weight, italic, wavy underline, strikethrough) |
-| `(ui:canvas (:prop val ...) draw-cmds...)` | Batched 2D GPU canvas (`ui:fill-rect`, `ui:stroke-line`, `ui:draw-text`) |
-| `(ui:uniform-list (:id ... :count n ...) item-fn)` | Virtualized uniform-height scrollable list (`ui:scroll-to-item`) |
-| `(ui:anchored (:x x :y y :anchor :top-left :priority n) child)` | Viewport-clamped floating overlay (deferred z-layer) |
-| `(ui:img (:src path-or-url :fit :cover :w ... :h ...))` | Image element |
-| `(ui:svg (:path path :size ... :color ...))` | Vector SVG element |
-| `(ui:mount child-view)` or bare `child-view` | Embed an independent nested CLOS `view` entity |
-| `(ui:spacer)` | Flexible spacer (`:flex-1 t`) |
+`cl-gpui` currently targets **GPUI `0.3` (`gpui` + `gpui_platform`)** with a committed `rust/Cargo.lock` for reproducible builds.
 
-Children automatically skip `nil`, flatten nested lists, and mount embedded `view` instances.
-
-### Style & Event Properties
-- **Layout:** `:flex`, `:flex-wrap`, `:flex-grow`, `:flex-shrink`, `:flex-1`, `:grid`, `:grid-cols`, `:grid-rows`, `:col-span`, `:row-span`, `:justify`, `:items`, `:self`, `:gap`, `:gap-x`, `:gap-y`
-- **Sizing & Spacing:** `:size`, `:w`, `:h`, `:min-w`, `:max-w`, `:min-h`, `:max-h` (numbers, `px`, `rems`, `pct`, `:full`, `:half`, `:auto`), `:p`/`:px`/`:py`/`:pt`..`:pl`, `:m`/`:mx`/`:my`/`:mt`..`:ml`, `:position`, `:top`..`:left`, `:z-index`, `:tab-index`
-- **Appearance:** `:bg`, `:color`, `:border`, `:border-color`, `:border-dashed`, `:rounded`, `:opacity`, `:shadow`, `:cursor` (`:arrow` `:pointer` `:ibeam` `:grab` `:grabbing` `:not-allowed` `:crosshair` `:ew-resize` `:ns-resize` `:col-resize` `:row-resize` `:nesw-resize` `:nwse-resize`), `:overflow`/`:overflow-x`/`:overflow-y`
-- **Typography:** `:text-size`, `:font-weight`, `:font-family`, `:text-align`, `:line-height`, `:truncate`, `:whitespace` (`:nowrap`)
-- **Interactive States:** `:hover (:bg ... :color ... :border-color ...)`, `:active (:bg ... :opacity ...)`
-- **Events:** `:on-click`, `:on-mouse-down`, `:on-mouse-up`, `:on-mouse-move`, `:on-hover`, `:on-key-down`, `:capture-key-down`, `:on-key-up`, `:on-modifiers-changed`, `:on-scroll`, `:on-bounds` — call `(ui:stop-propagation)` or `(ui:prevent-default)` inside any handler
-- **Desktop & Utilities:** `ui:clipboard-read`, `ui:clipboard-write`, `ui:primary-selection-read`, `ui:primary-selection-write`, `ui:window-bounds`, `ui:window-appearance`, `ui:window-scale-factor`, `ui:toggle-fullscreen`, `ui:minimize-window`, `ui:zoom-window`, `ui:open-url`, `ui:after`, `ui:every`, `ui:cancel-timer`
+- Because upstream GPUI is pre-1.0, `cl-gpui` follows `0.x.y` SemVer: patch versions (`0.x.Z`) preserve Common Lisp API and C-ABI compatibility, while minor versions (`0.Y.0`) may track upstream GPUI upgrades and bump `GPUI_FFI_ABI_VERSION`.
+- See **[docs/API.md](docs/API.md)** for the full symbol-by-symbol API reference and **[CHANGELOG.md](CHANGELOG.md)** for version history.
 
 ---
 

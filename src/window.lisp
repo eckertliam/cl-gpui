@@ -38,6 +38,18 @@
     (when win
       (setf (window-open-p win) nil))))
 
+(defun %install-window-observers (window-id view)
+  (let ((app-cb (%register-persistent-callback
+                 view (lambda (ev)
+                        (on-appearance-change view (event-appearance ev)))))
+        (bounds-cb (%register-persistent-callback
+                    view (lambda (ev)
+                           (on-window-resize view
+                                             (event-bounds-width ev)
+                                             (event-bounds-height ev))))))
+    (when (running-p)
+      (cl-gpui.ffi:%gpui-window-set-observers window-id app-cb bounds-cb))))
+
 (defun open-window (view &key
                            (title "cl-gpui")
                            (width 800)
@@ -87,6 +99,7 @@ handlers, or from a background REPL thread."
               (setf (gethash win-id *windows*) win))
             (setf (%view-window-id view) win-id
                   (%view-mounted-p view) t)
+            (%install-window-observers win-id view)
             (on-mount view win)
             win))))))
 

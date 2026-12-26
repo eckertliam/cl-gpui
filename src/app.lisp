@@ -18,23 +18,32 @@
 
 (defvar *on-ready-fn* nil)
 (defvar *dispatch-table* (make-hash-table :test 'eql))
+(defvar *menu-actions* (make-hash-table :test 'eql))
 (defvar *next-dispatch-id* 0)
 
 (defvar *timer-table* (make-hash-table :test 'eql))
 (defvar *next-timer-id* 0)
+
+(defvar *dialog-table* (make-hash-table :test 'eql))
+(defvar *next-dialog-id* 0)
 
 (defun running-p ()
   "Return T if the GPUI application loop is currently active."
   (not (null *running-p*)))
 
 (defun load-gpui-library (&optional path)
-  "Load the Rust gpui-ffi shared library."
+  "Load the Rust gpui-ffi shared library and verify its ABI version."
   (cl-gpui.ffi:load-gpui-library path))
 
 (defun gpui-version ()
   "Return the version string of the loaded libgpui_ffi library."
   (load-gpui-library)
   (cl-gpui.ffi:%gpui-version))
+
+(defun gpui-abi-version ()
+  "Return the integer C-ABI version reported by the loaded libgpui_ffi library."
+  (load-gpui-library)
+  (cl-gpui.ffi:%gpui-abi-version))
 
 (defun %record-callback-error (where condition)
   (setf *last-callback-error* condition)
@@ -97,6 +106,12 @@
       (%record-callback-error 'event c)
       0)))
 
+(cffi:defcallback %list-range-begin-trampoline :void ((callback-id :uint64))
+  (handler-case
+      (%clear-list-row-callbacks callback-id)
+    (error (c)
+      (%record-callback-error 'list-range-begin c))))
+
 (cffi:defcallback %list-item-trampoline :pointer ((callback-id :uint64)
                                                   (view-id :uint64)
                                                   (window-id :uint64)
@@ -110,7 +125,7 @@
                    (fn (cdr entry))
                    (item-node (funcall fn index)))
               (%lower-node item-node
-                           (lambda (cb) (%register-view-callback view cb))
+                           (lambda (cb) (%register-list-row-callback callback-id view cb))
                            :window-id window-id
                            :register-list-callback (lambda (cb) (%register-list-callback view cb))))))
     (error (c)
@@ -129,11 +144,31 @@
     (error (c)
       (%record-callback-error 'timer c))))
 
+(cffi:defcallback %dialog-trampoline :void ((request-id :uint64)
+                                            (status :int32)
+                                            (choice-index :int64)
+                                            (payload-ptr :pointer))
+  (handler-case
+      (let ((handler (bt:with-lock-held (*registry-lock*)
+                       (prog1 (gethash request-id *dialog-table*)
+                         (remhash request-id *dialog-table*))))
+            (payload (unless (cffi:null-pointer-p payload-ptr)
+                       (cffi:foreign-string-to-lisp payload-ptr :encoding :utf-8))))
+        (when handler
+          (funcall handler status choice-index payload)))
+    (error (c)
+      (%record-callback-error 'dialog c))))
+
 (cffi:defcallback %dispatch-trampoline :void ((thunk-id :uint64))
   (handler-case
       (let ((thunk (bt:with-lock-held (*registry-lock*)
-                     (prog1 (gethash thunk-id *dispatch-table*)
-                       (remhash thunk-id *dispatch-table*)))))
+                     (multiple-value-bind (fn found-p)
+                         (gethash thunk-id *dispatch-table*)
+                       (if found-p
+                           (progn
+                             (remhash thunk-id *dispatch-table*)
+                             fn)
+                           (gethash thunk-id *menu-actions*))))))
         (when thunk
           (funcall thunk)))
     (error (c)
@@ -159,7 +194,7 @@
       (%record-callback-error 'on-ready c))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Public Runtime, Clipboard, Timer & REPL API
+;;; Public Runtime, Fonts, Menus, Dialogs, Clipboard, Timer & REPL API
 ;;; ---------------------------------------------------------------------------
 
 (defun %install-callbacks ()
@@ -172,7 +207,9 @@
    'set-callbacks)
   (%check-ffi-status
    (cl-gpui.ffi:%gpui-set-extra-callbacks (cffi:callback %list-item-trampoline)
-                                          (cffi:callback %timer-trampoline))
+                                          (cffi:callback %list-range-begin-trampoline)
+                                          (cffi:callback %timer-trampoline)
+                                          (cffi:callback %dialog-trampoline))
    'set-extra-callbacks))
 
 (defun %reset-runtime-state ()
@@ -180,9 +217,12 @@
     (clrhash *views*)
     (clrhash *callbacks*)
     (clrhash *list-callbacks*)
+    (clrhash *list-row-callbacks*)
     (clrhash *windows*)
     (clrhash *dispatch-table*)
-    (clrhash *timer-table*)))
+    (clrhash *menu-actions*)
+    (clrhash *timer-table*)
+    (clrhash *dialog-table*)))
 
 (defun dispatch (fn)
   "Schedule zero-argument function FN to execute on the GPUI main UI thread.
@@ -227,6 +267,250 @@ Returns a timer ID that can be passed to CANCEL-TIMER."
     (%check-ffi-status (cl-gpui.ffi:%gpui-timer-cancel timer-id) 'cancel-timer))
   t)
 
+;;; Custom fonts
+
+(defun add-font-bytes (octets)
+  "Register a TrueType/OpenType font from a sequence/vector of (unsigned-byte 8) OCTETS
+into GPUI's TextSystem. Call while GPUI is running (e.g. inside RUN's ready callback)."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let ((len (length octets)))
+    (when (zerop len)
+      (error 'gpui-error :message "add-font-bytes: empty octet sequence"))
+    (cffi:with-foreign-object (buf :uint8 len)
+      (etypecase octets
+        ((simple-array (unsigned-byte 8) (*))
+         (dotimes (i len)
+           (setf (cffi:mem-aref buf :uint8 i) (aref octets i))))
+        (sequence
+         (let ((i 0))
+           (map nil (lambda (b)
+                      (setf (cffi:mem-aref buf :uint8 i) b)
+                      (incf i))
+                octets))))
+      (%check-ffi-status (cl-gpui.ffi:%gpui-add-font-bytes buf len) 'add-font-bytes)))
+  t)
+
+(defun load-font-file (path)
+  "Load a TrueType/OpenType font file at PATH (pathname or string) into GPUI's TextSystem."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-load-font-file (namestring path)) 'load-font-file)
+  t)
+
+;;; Native application menus
+
+(defstruct (menu-spec (:constructor %make-menu-spec (name items)))
+  "A native menu or submenu specification."
+  (name "" :type string)
+  (items nil :type list))
+
+(defstruct (menu-item-spec (:constructor %make-menu-item-spec))
+  "A clickable native menu item specification."
+  (name "" :type string)
+  (on-action nil)
+  (checked nil :type boolean)
+  (disabled nil :type boolean))
+
+(defstruct (menu-separator-spec (:constructor %make-menu-separator-spec))
+  "A visual separator line inside a native menu.")
+
+(defun menu (name &rest items)
+  "Construct a native menu (or submenu) named NAME containing ITEMS.
+ITEMS may be MENU-ITEMs, MENU-SEPARATORs, nested MENUs, lists of items, or NIL."
+  (let ((acc nil))
+    (labels ((walk (x)
+               (cond
+                 ((null x) nil)
+                 ((or (typep x 'menu-item-spec)
+                      (typep x 'menu-separator-spec)
+                      (typep x 'menu-spec))
+                  (push x acc))
+                 ((listp x) (dolist (el x) (walk el)))
+                 (t (error 'gpui-error
+                           :message (format nil "Invalid menu entry: ~S" x))))))
+      (dolist (item items) (walk item)))
+    (%make-menu-spec (princ-to-string name) (nreverse acc))))
+
+(defun menu-item (name on-action &key checked disabled)
+  "Construct a clickable native menu item invoking zero-argument function ON-ACTION."
+  (when on-action
+    (check-type on-action function))
+  (%make-menu-item-spec :name (princ-to-string name)
+                        :on-action on-action
+                        :checked (not (null checked))
+                        :disabled (not (null disabled))))
+
+(defun menu-separator ()
+  "Construct a native menu separator."
+  (%make-menu-separator-spec))
+
+(defun %lower-menu-spec (spec register-action)
+  (check-type spec menu-spec)
+  (let ((ptr (cl-gpui.ffi:%gpui-menu-new (menu-spec-name spec)))
+        (transferred nil))
+    (unwind-protect
+         (progn
+           (dolist (item (menu-spec-items spec))
+             (etypecase item
+               (menu-separator-spec
+                (cl-gpui.ffi:%gpui-menu-add-separator ptr))
+               (menu-item-spec
+                (let ((action-id (if (menu-item-spec-on-action item)
+                                     (funcall register-action (menu-item-spec-on-action item))
+                                     0)))
+                  (cl-gpui.ffi:%gpui-menu-add-action ptr
+                                                     (menu-item-spec-name item)
+                                                     action-id
+                                                     (menu-item-spec-checked item)
+                                                     (menu-item-spec-disabled item))))
+               (menu-spec
+                (let ((sub-ptr (%lower-menu-spec item register-action)))
+                  (cl-gpui.ffi:%gpui-menu-add-submenu ptr sub-ptr)))))
+           (setf transferred t)
+           ptr)
+      (unless transferred
+        (cl-gpui.ffi:%gpui-menu-free ptr)))))
+
+(defun set-menus (&rest menus)
+  "Install top-level native application MENUS (constructed via MENU, MENU-ITEM, MENU-SEPARATOR).
+Replaces any previously installed menu bar and menu action callbacks."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (let* ((flat-menus (loop for m in menus
+                           if (listp m) append m
+                           else collect m))
+         (new-actions (make-hash-table :test 'eql))
+         (ptrs nil)
+         (transferred nil))
+    (flet ((register-action (fn)
+             (let ((id (bt:with-lock-held (*registry-lock*)
+                         (incf *next-dispatch-id*))))
+               (setf (gethash id new-actions) fn)
+               id)))
+      (unwind-protect
+           (progn
+             (setf ptrs (mapcar (lambda (m) (%lower-menu-spec m #'register-action))
+                                flat-menus))
+             (let ((count (length ptrs)))
+               (cffi:with-foreign-object (arr :pointer (max 1 count))
+                 (loop for p in ptrs
+                       for i from 0
+                       do (setf (cffi:mem-aref arr :pointer i) p))
+                 (bt:with-lock-held (*registry-lock*)
+                   (clrhash *menu-actions*)
+                   (maphash (lambda (k v) (setf (gethash k *menu-actions*) v))
+                            new-actions))
+                 (setf transferred t)
+                 (%check-ffi-status
+                  (cl-gpui.ffi:%gpui-app-set-menus (if (zerop count) (cffi:null-pointer) arr)
+                                                   count)
+                  'set-menus))))
+        (unless transferred
+          (dolist (p ptrs)
+            (unless (cffi:null-pointer-p p)
+              (cl-gpui.ffi:%gpui-menu-free p)))))))
+  t)
+
+;;; Native file & alert dialogs
+
+(defun %register-dialog-handler (fn)
+  (bt:with-lock-held (*registry-lock*)
+    (let ((id (incf *next-dialog-id*)))
+      (setf (gethash id *dialog-table*) fn)
+      id)))
+
+(defun prompt-open-paths (&key (files t) (directories nil) (multiple nil) prompt on-result)
+  "Open a native file/directory picker dialog asynchronously.
+ON-RESULT is called on the UI thread with a list of selected path strings, or NIL if cancelled."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (when on-result
+    (check-type on-result function))
+  (let ((req-id (%register-dialog-handler
+                 (lambda (status choice payload)
+                   (declare (ignore choice))
+                   (when on-result
+                     (funcall on-result
+                              (when (zerop status)
+                                (%split-nonempty-lines payload))))))))
+    (if prompt
+        (cffi:with-foreign-string (c-prompt (princ-to-string prompt) :encoding :utf-8)
+          (%check-ffi-status
+           (cl-gpui.ffi:%gpui-prompt-open-paths req-id
+                                                (not (null files))
+                                                (not (null directories))
+                                                (not (null multiple))
+                                                c-prompt)
+           'prompt-open-paths))
+        (%check-ffi-status
+         (cl-gpui.ffi:%gpui-prompt-open-paths req-id
+                                              (not (null files))
+                                              (not (null directories))
+                                              (not (null multiple))
+                                              (cffi:null-pointer))
+         'prompt-open-paths)))
+  t)
+
+(defun prompt-save-path (directory &key suggested-name on-result)
+  "Open a native save-file dialog rooted at DIRECTORY asynchronously.
+ON-RESULT is called on the UI thread with the selected path string, or NIL if cancelled."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (when on-result
+    (check-type on-result function))
+  (let ((req-id (%register-dialog-handler
+                 (lambda (status choice payload)
+                   (declare (ignore choice))
+                   (when on-result
+                     (funcall on-result (when (zerop status) payload)))))))
+    (if suggested-name
+        (cffi:with-foreign-string (c-name (princ-to-string suggested-name) :encoding :utf-8)
+          (%check-ffi-status
+           (cl-gpui.ffi:%gpui-prompt-save-path req-id (namestring directory) c-name)
+           'prompt-save-path))
+        (%check-ffi-status
+         (cl-gpui.ffi:%gpui-prompt-save-path req-id (namestring directory) (cffi:null-pointer))
+         'prompt-save-path)))
+  t)
+
+(defun %encode-prompt-level (level)
+  (ecase level
+    (:info 0)
+    (:warning 1)
+    (:critical 2)))
+
+(defun prompt-alert (window-or-id message &key (level :info) detail (buttons '("OK")) on-result)
+  "Display a native modal alert/confirmation dialog attached to WINDOW-OR-ID asynchronously.
+LEVEL is one of :INFO, :WARNING, or :CRITICAL. BUTTONS is a list of button label strings.
+ON-RESULT is called with the 0-based clicked button index, or NIL if dismissed/cancelled."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (when on-result
+    (check-type on-result function))
+  (let ((req-id (%register-dialog-handler
+                 (lambda (status choice payload)
+                   (declare (ignore payload))
+                   (when on-result
+                     (funcall on-result (when (and (zerop status) (>= choice 0))
+                                          choice))))))
+        (buttons-str (format nil "~{~A~^~%~}" (mapcar #'princ-to-string (or buttons '("OK")))))
+        (win-id (%window-id-designator window-or-id))
+        (lvl (%encode-prompt-level level)))
+    (if detail
+        (cffi:with-foreign-string (c-detail (princ-to-string detail) :encoding :utf-8)
+          (%check-ffi-status
+           (cl-gpui.ffi:%gpui-window-prompt win-id req-id lvl (princ-to-string message)
+                                            c-detail buttons-str)
+           'prompt-alert))
+        (%check-ffi-status
+         (cl-gpui.ffi:%gpui-window-prompt win-id req-id lvl (princ-to-string message)
+                                          (cffi:null-pointer) buttons-str)
+         'prompt-alert)))
+  t)
+
+;;; Clipboard, URLs & Run Loop
+
 (defun %read-owned-c-string (ptr)
   (unless (cffi:null-pointer-p ptr)
     (unwind-protect
@@ -247,13 +531,14 @@ Returns a timer ID that can be passed to CANCEL-TIMER."
   text)
 
 (defun primary-selection-read ()
-  "Read plain text from the X11/Wayland primary selection, or return NIL."
+  "Read plain text from the X11/Wayland primary selection, or return NIL.
+Returns NIL on macOS and Windows where primary selection does not exist."
   (unless (running-p)
     (error 'gpui-not-running-error))
   (%read-owned-c-string (cl-gpui.ffi:%gpui-primary-read)))
 
 (defun primary-selection-write (text)
-  "Write TEXT to the X11/Wayland primary selection."
+  "Write TEXT to the X11/Wayland primary selection (no-op on macOS and Windows)."
   (unless (running-p)
     (error 'gpui-not-running-error))
   (%check-ffi-status (cl-gpui.ffi:%gpui-primary-write (princ-to-string text))
@@ -276,6 +561,8 @@ Returns a timer ID that can be passed to CANCEL-TIMER."
 (defun run (on-ready &key (headless nil))
   "Start the GPUI application event loop and invoke ON-READY once initialized.
 Blocks the calling thread until QUIT is called or the platform exits.
+Hardware floating-point traps are masked around the GPU event loop so Metal, Vulkan,
+and DirectX drivers do not trigger spurious SBCL/ECL arithmetic conditions.
 Pass :HEADLESS T to run without a display server or GPU (for tests and CI)."
   (check-type on-ready function)
   (load-gpui-library)
@@ -284,10 +571,11 @@ Pass :HEADLESS T to run without a display server or GPU (for tests and CI)."
     (setf *last-callback-error* nil
           *running-p* t)
     (unwind-protect
-         (%check-ffi-status
-          (cl-gpui.ffi:%gpui-app-run (not (null headless))
-                                     (cffi:callback %ready-trampoline))
-          'app-run)
+         (cl-gpui.ffi:with-gpu-float-traps-masked
+           (%check-ffi-status
+            (cl-gpui.ffi:%gpui-app-run (not (null headless))
+                                       (cffi:callback %ready-trampoline))
+            'app-run))
       (setf *running-p* nil)
       (%reset-runtime-state)))
   t)

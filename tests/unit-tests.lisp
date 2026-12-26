@@ -123,3 +123,33 @@
       (is (= 1 (sample-internal v)))
       (setf notify-count (length cl-gpui::*batched-views*))
       (is (= 1 notify-count)))))
+
+(test linear-gradient-and-menus
+  (let ((grad (ui:linear-gradient 135 :indigo-600 :emerald-500 :from-pct 0.1 :to-pct 0.9)))
+    (is (typep grad 'cl-gpui::linear-gradient-spec))
+    (is (approx= 135.0f0 (cl-gpui::linear-gradient-spec-angle grad)))
+    (is (approx= 0.1f0 (cl-gpui::linear-gradient-spec-from-pct grad)))
+    (is (approx= 0.9f0 (cl-gpui::linear-gradient-spec-to-pct grad))))
+  (let* ((m (ui:menu "File"
+              (ui:menu-item "New" (lambda () nil))
+              nil
+              (ui:menu-separator)
+              (list (ui:menu-item "Save" (lambda () nil) :checked t :disabled nil)
+                    (ui:menu "Recent"
+                      (ui:menu-item "init.lisp" (lambda () nil)))))))
+    (is (typep m 'cl-gpui::menu-spec))
+    (is (string= "File" (cl-gpui::menu-spec-name m)))
+    (is (= 4 (length (cl-gpui::menu-spec-items m))))
+    (is (typep (second (cl-gpui::menu-spec-items m)) 'cl-gpui::menu-separator-spec))
+    (is (typep (fourth (cl-gpui::menu-spec-items m)) 'cl-gpui::menu-spec)))
+  (signals ui:gpui-error
+    (ui:menu "Bad" :not-a-menu-item)))
+
+(test abi-mismatch-condition-and-line-splitting
+  (let ((c (make-condition 'ui:gpui-abi-mismatch :expected 2 :actual 1)))
+    (is (= 2 (ui:gpui-abi-expected c)))
+    (is (= 1 (ui:gpui-abi-actual c)))
+    (is (search "expects ABI 2" (princ-to-string c))))
+  (is (equal '("/tmp/a.txt" "/tmp/b.txt")
+             (cl-gpui::%split-nonempty-lines (format nil "/tmp/a.txt~%/tmp/b.txt~%"))))
+  (is (null (cl-gpui::%split-nonempty-lines ""))))

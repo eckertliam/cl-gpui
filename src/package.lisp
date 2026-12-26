@@ -3,7 +3,9 @@
   (:export
    ;; Library management
    #:libgpui-ffi
+   #:+expected-abi-version+
    #:*library-loaded-p*
+   #:with-gpu-float-traps-masked
    #:load-gpui-library
    #:find-gpui-library-path
    ;; Event kinds, modifier masks & action flags
@@ -22,6 +24,7 @@
    #:+event-text-input+
    #:+event-text-mark+
    #:+event-appearance-changed+
+   #:+event-file-drop+
    #:+mod-shift+
    #:+mod-control+
    #:+mod-alt+
@@ -34,16 +37,30 @@
    #:gpui-window-options-t
    ;; Diagnostics & runtime
    #:%gpui-version
+   #:%gpui-abi-version
    #:%gpui-last-error
    #:%gpui-string-free
    #:%gpui-set-callbacks
    #:%gpui-set-extra-callbacks
    #:%gpui-app-run
    #:%gpui-app-quit
+   ;; Fonts, menus & native dialogs
+   #:%gpui-add-font-bytes
+   #:%gpui-load-font-file
+   #:%gpui-menu-new
+   #:%gpui-menu-add-action
+   #:%gpui-menu-add-separator
+   #:%gpui-menu-add-submenu
+   #:%gpui-menu-free
+   #:%gpui-app-set-menus
+   #:%gpui-prompt-open-paths
+   #:%gpui-prompt-save-path
+   #:%gpui-window-prompt
    ;; Windows & URLs
    #:%gpui-open-window
    #:%gpui-window-close
    #:%gpui-window-set-title
+   #:%gpui-window-set-observers
    #:%gpui-window-toggle-fullscreen
    #:%gpui-window-minimize
    #:%gpui-window-zoom
@@ -127,6 +144,7 @@
    #:%gpui-node-z-index
    #:%gpui-node-tab-index
    #:%gpui-node-bg
+   #:%gpui-node-bg-gradient
    #:%gpui-node-text-color
    #:%gpui-node-border-width
    #:%gpui-node-border-color
@@ -158,7 +176,8 @@
    #:%gpui-node-on-key-up
    #:%gpui-node-on-modifiers-changed
    #:%gpui-node-on-scroll
-   #:%gpui-node-on-bounds))
+   #:%gpui-node-on-bounds
+   #:%gpui-node-on-file-drop))
 
 (defpackage #:cl-gpui
   (:nicknames #:gpui)
@@ -169,12 +188,16 @@
    #:gpui-error
    #:gpui-ffi-error
    #:gpui-library-not-found
+   #:gpui-abi-mismatch
+   #:gpui-abi-expected
+   #:gpui-abi-actual
    #:gpui-not-running-error
    #:gpui-error-message
 
    ;; Library & runtime
    #:load-gpui-library
    #:gpui-version
+   #:gpui-abi-version
    #:*callback-error-policy*
    #:*last-callback-error*
    #:running-p
@@ -188,13 +211,24 @@
    #:cancel-timer
    #:open-url
 
+   ;; Custom fonts, native menus & dialogs
+   #:load-font-file
+   #:add-font-bytes
+   #:menu
+   #:menu-item
+   #:menu-separator
+   #:set-menus
+   #:prompt-open-paths
+   #:prompt-save-path
+   #:prompt-alert
+
    ;; Clipboard & primary selection
    #:clipboard-read
    #:clipboard-write
    #:primary-selection-read
    #:primary-selection-write
 
-   ;; Colors
+   ;; Colors & gradients
    #:color
    #:color-p
    #:color-r
@@ -207,6 +241,7 @@
    #:hex-color
    #:with-alpha
    #:coerce-color
+   #:linear-gradient
 
    ;; Units & style helpers
    #:length-spec
@@ -263,6 +298,7 @@
    #:event-key
    #:event-key-char
    #:event-text
+   #:event-paths
    #:shift-p
    #:control-p
    #:alt-p
@@ -313,6 +349,8 @@
    #:on-blur
    #:on-text-input
    #:on-text-mark
+   #:on-appearance-change
+   #:on-window-resize
    #:enable-text-input
    #:set-ime-cursor-bounds
    #:notify

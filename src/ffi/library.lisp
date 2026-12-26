@@ -1,7 +1,25 @@
 (in-package #:cl-gpui.ffi)
 
+(defconstant +expected-abi-version+ 2
+  "C-ABI version expected from libgpui_ffi.")
+
 (defvar *library-loaded-p* nil
-  "Non-NIL once libgpui_ffi has been loaded into the Lisp image.")
+  "Non-NIL once libgpui_ffi has been loaded and ABI-verified.")
+
+(defmacro with-gpu-float-traps-masked (&body body)
+  "Execute BODY with hardware floating-point exception traps masked.
+GPU drivers (Metal, Vulkan/wgpu, DirectX) routinely perform operations that raise
+masked IEEE-754 flags; unmasking them on SBCL/CCL/ECL can cause spurious crashes."
+  #+sbcl
+  `(sb-int:with-float-traps-masked (:invalid :divide-by-zero :overflow :underflow :inexact)
+     ,@body)
+  #+ecl
+  `(let ((prev-fpe (ext:trap-fpe t nil)))
+     (unwind-protect
+          (progn ,@body)
+       (ext:trap-fpe prev-fpe t)))
+  #-(or sbcl ecl)
+  `(progn ,@body))
 
 (defun %platform-library-name ()
   #+darwin "libgpui_ffi.dylib"
@@ -19,6 +37,7 @@
             (push (merge-pathnames lib-name p) candidates)
             (push p candidates))))
     (when sys-dir
+      (push (merge-pathnames (format nil "lib/~A" lib-name) sys-dir) candidates)
       (push (merge-pathnames (format nil "rust/target/release/~A" lib-name) sys-dir) candidates)
       (push (merge-pathnames (format nil "rust/target/debug/~A" lib-name) sys-dir) candidates))
     (push (pathname lib-name) candidates)
@@ -36,10 +55,18 @@
   (:windows (:or "gpui_ffi.dll"))
   (t (:default "libgpui_ffi")))
 
+(defun %verify-abi-version ()
+  (let ((actual (cffi:foreign-funcall "gpui_abi_version" :uint32)))
+    (unless (= actual +expected-abi-version+)
+      (error 'cl-gpui:gpui-abi-mismatch
+             :expected +expected-abi-version+
+             :actual actual))
+    actual))
+
 (defun load-gpui-library (&optional path)
-  "Load the Rust gpui-ffi shared library.
+  "Load the Rust gpui-ffi shared library and verify its ABI version.
 If PATH is provided, load directly from PATH; otherwise search CL_GPUI_LIB_PATH,
-the repository's rust/target/{release,debug}/ directories, and system library paths."
+`lib/` (prebuilt binaries), `rust/target/{release,debug}/`, and system library paths."
   (when (and *library-loaded-p* (null path))
     (return-from load-gpui-library t))
   (let ((resolved (or path (find-gpui-library-path))))
@@ -48,6 +75,7 @@ the repository's rust/target/{release,debug}/ directories, and system library pa
           (if resolved
               (cffi:load-foreign-library resolved)
               (cffi:use-foreign-library libgpui-ffi))
+          (%verify-abi-version)
           (setf *library-loaded-p* t)
           t)
       (cffi:load-foreign-library-error ()

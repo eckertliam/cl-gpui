@@ -35,7 +35,8 @@
   (is (ui:load-gpui-library))
   (let ((ver (ui:gpui-version)))
     (is (stringp ver))
-    (is (plusp (length ver)))))
+    (is (plusp (length ver))))
+  (is (= cl-gpui.ffi:+expected-abi-version+ (ui:gpui-abi-version))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Reactive DEFVIEW & Background Thread Notify
@@ -427,3 +428,130 @@
     (is (member appearance '(:light :vibrant-light :dark :vibrant-dark)))
     (is (> scale 0.0f0))
     (is (typep ui:*last-callback-error* 'error))))
+
+;;; ---------------------------------------------------------------------------
+;;; 8. Bounded Uniform-List Row Callbacks (No Leak Across Scrolls)
+;;; ---------------------------------------------------------------------------
+
+(ui:defview interactive-list-view ()
+  ((render-batches :initform 0 :accessor il-batches :reactive nil)))
+
+(defmethod ui:render ((view interactive-list-view))
+  (ui:uniform-list (:id "bounded-cb-list" :count 50000 :size :full :bg :slate-900)
+    (lambda (idx)
+      (incf (il-batches view))
+      (ui:div (:h 24
+               :px 8
+               :on-click (lambda (ev) (declare (ignore ev)) nil))
+        (ui:text "Row ~D" idx)))))
+
+(test headless-uniform-list-row-callbacks-stay-bounded
+  (let ((view (make-instance 'interactive-list-view))
+        (max-callback-count 0)
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window view :title "Bounded Callbacks" :width 300 :height 200)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until (lambda () (plusp (il-batches view))) :timeout 4.0)
+                           (dolist (offset '(0 5000 10000 15000 20000 25000 30000 35000 40000))
+                             (ui:scroll-to-item "bounded-cb-list" offset :strategy :top)
+                             (sleep 0.02)
+                             (let ((n (bt:with-lock-held (cl-gpui::*registry-lock*)
+                                        (hash-table-count cl-gpui::*callbacks*))))
+                               (when (> n max-callback-count)
+                                 (setf max-callback-count n)))))
+                      (ui:quit)))
+                  :name "bounded-cb-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (> (il-batches view) 20))
+    ;; Without range-scoped clearing, scrolling 9 offsets would leak 9x row callbacks.
+    (is (< max-callback-count 60))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 9. Pre-Mount Child View IME Config (apply_pending_view_config in new_child)
+;;; ---------------------------------------------------------------------------
+
+(test headless-pre-mount-child-view-ime
+  (let* ((a (make-instance 'child-pane-view :label "PreMountA"))
+         (b (make-instance 'child-pane-view :label "PreMountB"))
+         (parent (make-instance 'split-parent-view :pane-a a :pane-b b))
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           ;; Configure IME on child view BEFORE open-window creates its GPUI entity.
+           (ui:enable-text-input a :enabled t)
+           (ui:set-ime-cursor-bounds a 10 10 2 16)
+           (let ((win (ui:open-window parent :title "Pre-Mount IME" :width 400 :height 200)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda () (plusp (cp-render-count a))) :timeout 4.0)
+                             (ui:dispatch-text-input win a "pre-mount-ok")
+                             (wait-until (lambda () (not (null (cp-committed-text a)))) :timeout 4.0))
+                        (ui:quit)))
+                    :name "pre-mount-ime-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (member "pre-mount-ok" (cp-committed-text a) :test #'string=))
+    (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 10. Desktop Primitives: Gradients, File Drop, Menus & Font Error Handling
+;;; ---------------------------------------------------------------------------
+
+(ui:defview desktop-primitives-view ()
+  ((rendered-p :initform nil :accessor dp-rendered-p :reactive nil)))
+
+(defmethod ui:render ((view desktop-primitives-view))
+  (setf (dp-rendered-p view) t)
+  (ui:div (:size :full
+           :bg (ui:linear-gradient 135 :indigo-600 :emerald-500 :from-pct 0.0 :to-pct 1.0)
+           :on-file-drop (lambda (ev) (declare (ignore ev)) nil)
+           :p 16)
+    (ui:text "Gradient & File Drop Surface")))
+
+(test headless-desktop-primitives-smoke
+  (let ((view (make-instance 'desktop-primitives-view))
+        (menu-installed-p nil)
+        (missing-font-errored-p nil)
+        (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:set-menus
+            (ui:menu "File"
+              (ui:menu-item "New" (lambda () nil))
+              (ui:menu-separator)
+              (ui:menu "Recent"
+                (ui:menu-item "demo.lisp" (lambda () nil) :checked t))))
+           (setf menu-installed-p t)
+           (ui:open-window view :title "Desktop Primitives" :width 360 :height 240)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until (lambda () (dp-rendered-p view)) :timeout 4.0)
+                           (handler-case
+                               (ui:load-font-file "/nonexistent/cl-gpui-missing-font.ttf")
+                             (ui:gpui-ffi-error ()
+                               (setf missing-font-errored-p t)))
+                           ;; Verify primary selection APIs do not crash on any platform
+                           (ui:primary-selection-write "cl-gpui-sel")
+                           (ui:primary-selection-read))
+                      (ui:quit)))
+                  :name "desktop-primitives-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is-true menu-installed-p)
+    (is-true (dp-rendered-p view))
+    (is-true missing-font-errored-p)
+    (is (null ui:*last-callback-error*))))

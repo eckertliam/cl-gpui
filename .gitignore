@@ -1,6 +1,10 @@
-# Rust build artifacts
+# Rust build artifacts (Cargo.lock is committed for reproducible builds)
 /rust/target/
-rust/Cargo.lock
+
+# Downloaded prebuilt native libraries (fetched via script/fetch-prebuilt.sh)
+/lib/*.so
+/lib/*.dylib
+/lib/*.dll
 
 # Common Lisp compiled artifacts
 *.fasl

@@ -28,6 +28,7 @@ pub const GPUI_EVENT_BOUNDS_CHANGED: u32 = 12;
 pub const GPUI_EVENT_TEXT_INPUT: u32 = 13;
 pub const GPUI_EVENT_TEXT_MARK: u32 = 14;
 pub const GPUI_EVENT_APPEARANCE_CHANGED: u32 = 15;
+pub const GPUI_EVENT_FILE_DROP: u32 = 16;
 
 pub const GPUI_MOD_SHIFT: u32 = 1 << 0;
 pub const GPUI_MOD_CONTROL: u32 = 1 << 1;
@@ -105,7 +106,10 @@ pub type GpuiViewDropCallback = extern "C" fn(view_id: u64);
 pub type GpuiWindowCloseCallback = extern "C" fn(window_id: u64);
 pub type GpuiListItemCallback =
     extern "C" fn(callback_id: u64, view_id: u64, window_id: u64, index: usize) -> *mut GpuiNode;
+pub type GpuiListRangeBeginCallback = extern "C" fn(callback_id: u64);
 pub type GpuiTimerCallback = extern "C" fn(timer_id: u64);
+pub type GpuiDialogCallback =
+    extern "C" fn(request_id: u64, status: i32, choice_index: i64, payload_utf8: *const c_char);
 pub type GpuiReadyCallback = extern "C" fn();
 
 #[derive(Clone, Copy, Default)]
@@ -116,7 +120,9 @@ pub struct CallbackTable {
     pub view_drop: Option<GpuiViewDropCallback>,
     pub window_close: Option<GpuiWindowCloseCallback>,
     pub list_item: Option<GpuiListItemCallback>,
+    pub list_range_begin: Option<GpuiListRangeBeginCallback>,
     pub timer: Option<GpuiTimerCallback>,
+    pub dialog: Option<GpuiDialogCallback>,
 }
 
 static CALLBACKS: RwLock<CallbackTable> = RwLock::new(CallbackTable {
@@ -126,7 +132,9 @@ static CALLBACKS: RwLock<CallbackTable> = RwLock::new(CallbackTable {
     view_drop: None,
     window_close: None,
     list_item: None,
+    list_range_begin: None,
     timer: None,
+    dialog: None,
 });
 
 pub fn set_callbacks(table: CallbackTable) {
@@ -137,11 +145,15 @@ pub fn set_callbacks(table: CallbackTable) {
 
 pub fn set_extra_callbacks(
     list_item: Option<GpuiListItemCallback>,
+    list_range_begin: Option<GpuiListRangeBeginCallback>,
     timer: Option<GpuiTimerCallback>,
+    dialog: Option<GpuiDialogCallback>,
 ) {
     if let Ok(mut guard) = CALLBACKS.write() {
         guard.list_item = list_item;
+        guard.list_range_begin = list_range_begin;
         guard.timer = timer;
+        guard.dialog = dialog;
     }
 }
 
@@ -475,6 +487,56 @@ pub fn dispatch_bounds_changed(
         ..Default::default()
     };
     invoke_event(callback_id, view_id, window_id, &ffi_ev, window, cx);
+}
+
+pub fn dispatch_appearance_changed(
+    callback_id: u64,
+    view_id: u64,
+    window_id: u64,
+    appearance: WindowAppearance,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ffi_ev = GpuiEvent {
+        kind: GPUI_EVENT_APPEARANCE_CHANGED,
+        appearance: appearance_to_u32(appearance),
+        ..Default::default()
+    };
+    invoke_event(callback_id, view_id, window_id, &ffi_ev, window, cx);
+}
+
+pub fn dispatch_file_drop(
+    callback_id: u64,
+    view_id: u64,
+    window_id: u64,
+    paths_joined: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text_cstr = CString::new(paths_joined).ok();
+    let ffi_ev = GpuiEvent {
+        kind: GPUI_EVENT_FILE_DROP,
+        text: text_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        ..Default::default()
+    };
+    invoke_event(callback_id, view_id, window_id, &ffi_ev, window, cx);
+}
+
+pub fn invoke_dialog_callback(
+    request_id: u64,
+    status: i32,
+    choice_index: i64,
+    payload: Option<&str>,
+) {
+    if let Some(cb) = callbacks().dialog {
+        let payload_cstr = payload.and_then(|s| CString::new(s).ok());
+        cb(
+            request_id,
+            status,
+            choice_index,
+            payload_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

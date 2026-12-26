@@ -1,20 +1,21 @@
 //! FFI element tree representation (`GpuiNode`) and lowering into GPUI `AnyElement`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AppContext, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    StyledImage, StyledText, UniformListScrollHandle, Window, anchored, deferred, div, img, point,
-    px, svg, uniform_list,
+    AnyElement, App, AppContext, ElementId, Entity, ExternalPaths, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, StyledText,
+    UniformListScrollHandle, Window, anchored, deferred, div, img, linear_color_stop,
+    linear_gradient, point, px, svg, uniform_list,
 };
 
 use crate::canvas::{CanvasNode, lower_canvas_inner};
 use crate::events::{
-    callbacks, dispatch_bounds_changed, dispatch_click, dispatch_hover, dispatch_key_down,
-    dispatch_key_up, dispatch_modifiers_changed, dispatch_mouse_down, dispatch_mouse_move,
-    dispatch_mouse_up, dispatch_scroll,
+    callbacks, dispatch_bounds_changed, dispatch_click, dispatch_file_drop, dispatch_hover,
+    dispatch_key_down, dispatch_key_up, dispatch_modifiers_changed, dispatch_mouse_down,
+    dispatch_mouse_move, dispatch_mouse_up, dispatch_scroll,
 };
 use crate::style::{
     Align, FlexDir, GpuiRgba, Justify, NodeStyle, OverflowKind, PositionKind, ShadowKind,
@@ -22,7 +23,10 @@ use crate::style::{
 };
 use crate::text::{DEFAULT_FONT_FAMILY, StyledRunSpec, build_text_runs};
 use crate::view::LispView;
-use crate::{register_list_scroll_handle, register_view_entity, with_active_context};
+use crate::{
+    apply_pending_view_config, register_list_scroll_handle, register_view_entity,
+    with_active_context,
+};
 
 #[derive(Debug, Default)]
 pub struct NodeEvents {
@@ -37,6 +41,7 @@ pub struct NodeEvents {
     pub on_modifiers_changed: Option<u64>,
     pub on_scroll: Option<u64>,
     pub on_bounds: Option<u64>,
+    pub on_file_drop: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -117,7 +122,11 @@ impl GpuiNode {
         Self::Text(text)
     }
 
-    pub fn new_styled_text(text: String, default_family: Option<String>, default_color: GpuiRgba) -> Self {
+    pub fn new_styled_text(
+        text: String,
+        default_family: Option<String>,
+        default_color: GpuiRgba,
+    ) -> Self {
         Self::StyledText(Box::new(StyledTextNode {
             text,
             runs: Vec::new(),
@@ -234,6 +243,7 @@ pub struct LowerContext<'a> {
     pub auto_id_counter: u64,
     pub existing_children: &'a mut HashMap<u64, Entity<LispView>>,
     pub next_children: &'a mut HashMap<u64, Entity<LispView>>,
+    pub next_lists: &'a mut HashSet<String>,
     pub window: &'a mut Window,
     pub cx: &'a mut App,
 }
@@ -260,9 +270,11 @@ impl GpuiNode {
                     existing
                 } else {
                     let window_id = lctx.window_id;
-                    let ent = lctx
-                        .cx
-                        .new(|cx| LispView::new_child(child_view_id, window_id, cx));
+                    let ent = lctx.cx.new(|cx| {
+                        let mut view = LispView::new_child(child_view_id, window_id, cx);
+                        apply_pending_view_config(child_view_id, &mut view);
+                        view
+                    });
                     register_view_entity(child_view_id, ent.downgrade());
                     ent
                 };
@@ -460,7 +472,13 @@ pub fn apply_style<T: Styled>(mut el: T, style: &NodeStyle) -> T {
         }
     }
 
-    if let Some(bg) = style.bg {
+    if let Some(grad) = style.bg_gradient {
+        el = el.bg(linear_gradient(
+            grad.angle,
+            linear_color_stop(Hsla::from(grad.from), grad.from_pct),
+            linear_color_stop(Hsla::from(grad.to), grad.to_pct),
+        ));
+    } else if let Some(bg) = style.bg {
         el = el.bg(bg);
     }
     if let Some(tc) = style.text_color {
@@ -598,6 +616,17 @@ fn wire_div_events(
             dispatch_scroll(cb_id, view_id, window_id, ev, window, cx);
         });
     }
+    if let Some(cb_id) = events.on_file_drop {
+        d = d.on_drop::<ExternalPaths>(move |paths, window, cx| {
+            let joined = paths
+                .paths()
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n");
+            dispatch_file_drop(cb_id, view_id, window_id, &joined, window, cx);
+        });
+    }
     d
 }
 
@@ -690,7 +719,11 @@ fn finalize_div_with_children(
     }
 }
 
-fn lower_div(node: DivNode, lctx: &mut LowerContext<'_>, root_focus: Option<&FocusHandle>) -> AnyElement {
+fn lower_div(
+    node: DivNode,
+    lctx: &mut LowerContext<'_>,
+    root_focus: Option<&FocusHandle>,
+) -> AnyElement {
     let view_id = lctx.view_id;
     let window_id = lctx.window_id;
     let children: Vec<AnyElement> = node
@@ -719,7 +752,6 @@ fn lower_canvas(
     let window_id = lctx.window_id;
     let bounds_cb = node.on_bounds.or(node.events.on_bounds);
     let inner = lower_canvas_inner(node.commands, bounds_cb, view_id, window_id);
-    // Avoid firing on_bounds twice on the wrapper div when canvas already fires it accurately.
     let mut events = node.events;
     events.on_bounds = None;
     finalize_div_with_children(
@@ -738,18 +770,24 @@ fn lower_uniform_list(node: UniformListNode, lctx: &mut LowerContext<'_>) -> Any
     let view_id = lctx.view_id;
     let window_id = lctx.window_id;
     let cb_id = node.item_callback_id;
+    lctx.next_lists.insert(node.id.clone());
     let scroll_handle = register_list_scroll_handle(&node.id, UniformListScrollHandle::new);
 
     let list = uniform_list(
         ElementId::Name(SharedString::from(node.id)),
         node.item_count,
         move |range, window, cx| {
-            let Some(item_cb) = callbacks().list_item else {
+            let cbs = callbacks();
+            let Some(item_cb) = cbs.list_item else {
                 return Vec::new();
             };
+            if let Some(range_begin_cb) = cbs.list_range_begin {
+                range_begin_cb(cb_id);
+            }
             let mut out = Vec::with_capacity(range.len());
             let mut dummy_existing = HashMap::new();
             let mut dummy_next = HashMap::new();
+            let mut dummy_lists = HashSet::new();
             for idx in range {
                 let raw = with_active_context(window, cx, || item_cb(cb_id, view_id, window_id, idx));
                 if !raw.is_null() {
@@ -760,6 +798,7 @@ fn lower_uniform_list(node: UniformListNode, lctx: &mut LowerContext<'_>) -> Any
                         auto_id_counter: (idx as u64).wrapping_mul(1024),
                         existing_children: &mut dummy_existing,
                         next_children: &mut dummy_next,
+                        next_lists: &mut dummy_lists,
                         window,
                         cx,
                     };

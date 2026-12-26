@@ -295,6 +295,15 @@ pub struct Inset {
     pub left: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LinearGradientSpec {
+    pub angle: f32,
+    pub from: GpuiRgba,
+    pub from_pct: f32,
+    pub to: GpuiRgba,
+    pub to_pct: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StateStyle {
     pub bg: Option<GpuiRgba>,
@@ -338,6 +347,7 @@ pub struct NodeStyle {
     pub inset: Option<Inset>,
 
     pub bg: Option<GpuiRgba>,
+    pub bg_gradient: Option<LinearGradientSpec>,
     pub text_color: Option<GpuiRgba>,
     pub border_width: Option<Edges>,
     pub border_color: Option<GpuiRgba>,

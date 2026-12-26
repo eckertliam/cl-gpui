@@ -8,7 +8,7 @@ else
 CARGO_FLAGS :=
 endif
 
-.PHONY: all build-rust build-rust-release test-rust test-lisp test run-hello run-counter run-todo run-showcase clean
+.PHONY: all build-rust build-rust-release fetch-prebuilt test-rust test-lisp test run-hello run-counter run-todo run-showcase clean
 
 all: build-rust
 
@@ -17,6 +17,9 @@ build-rust:
 
 build-rust-release:
 	cd rust && $(CARGO) build --lib --release
+
+fetch-prebuilt:
+	./script/fetch-prebuilt.sh
 
 test-rust:
 	cd rust && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) test

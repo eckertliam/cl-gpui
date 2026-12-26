@@ -1,0 +1,114 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build libgpui_ffi (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            built_file: rust/target/x86_64-unknown-linux-gnu/release/libgpui_ffi.so
+            asset_name: libgpui_ffi-linux-x86_64.so
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            built_file: rust/target/aarch64-apple-darwin/release/libgpui_ffi.dylib
+            asset_name: libgpui_ffi-macos-arm64.dylib
+          - label: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            built_file: rust/target/x86_64-apple-darwin/release/libgpui_ffi.dylib
+            asset_name: libgpui_ffi-macos-x86_64.dylib
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            built_file: rust/target/x86_64-pc-windows-msvc/release/gpui_ffi.dll
+            asset_name: libgpui_ffi-windows-x86_64.dll
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GPUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: release-${{ matrix.label }}
+
+      - name: Build release cdylib
+        working-directory: rust
+        run: cargo build --lib --release --target ${{ matrix.target }} --locked
+
+      - name: Stage release asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.built_file }}" "dist/${{ matrix.asset_name }}"
+
+      - name: Upload built binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all built assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum libgpui_ffi-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release assets on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/libgpui_ffi-*
+            dist/SHA256SUMS.txt

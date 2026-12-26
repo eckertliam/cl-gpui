@@ -26,7 +26,10 @@
 extern "C" {
 #endif
 
+#define GPUI_FFI_ABI_VERSION 2u
+
 typedef struct GpuiNode GpuiNode;
+typedef struct GpuiMenu GpuiMenu;
 
 typedef enum {
     GPUI_FLEX_ROW = 0,
@@ -133,7 +136,8 @@ typedef enum {
     GPUI_EVENT_BOUNDS_CHANGED = 12,
     GPUI_EVENT_TEXT_INPUT = 13,
     GPUI_EVENT_TEXT_MARK = 14,
-    GPUI_EVENT_APPEARANCE_CHANGED = 15
+    GPUI_EVENT_APPEARANCE_CHANGED = 15,
+    GPUI_EVENT_FILE_DROP = 16
 } GpuiEventKind;
 
 /* Modifier bitmask */
@@ -196,11 +200,17 @@ typedef GpuiNode *(*GpuiListItemCallback)(uint64_t callback_id,
                                           uint64_t view_id,
                                           uint64_t window_id,
                                           size_t index);
+typedef void (*GpuiListRangeBeginCallback)(uint64_t callback_id);
 typedef void (*GpuiTimerCallback)(uint64_t timer_id);
+typedef void (*GpuiDialogCallback)(uint64_t request_id,
+                                   int32_t status,
+                                   int64_t choice_index,
+                                   const char *payload_utf8);
 typedef void (*GpuiReadyCallback)(void);
 
 /* Diagnostics */
 const char *gpui_version(void);
+uint32_t gpui_abi_version(void);
 const char *gpui_last_error(void);
 void gpui_string_free(char *s);
 
@@ -211,14 +221,31 @@ int32_t gpui_set_callbacks(GpuiRenderCallback render_cb,
                            GpuiViewDropCallback view_drop_cb,
                            GpuiWindowCloseCallback window_close_cb);
 int32_t gpui_set_extra_callbacks(GpuiListItemCallback list_item_cb,
-                                 GpuiTimerCallback timer_cb);
+                                 GpuiListRangeBeginCallback list_range_begin_cb,
+                                 GpuiTimerCallback timer_cb,
+                                 GpuiDialogCallback dialog_cb);
 int32_t gpui_app_run(bool headless, GpuiReadyCallback on_ready);
 int32_t gpui_app_quit(void);
+
+/* Fonts, menus & native dialogs */
+int32_t gpui_add_font_bytes(const uint8_t *data, size_t len);
+int32_t gpui_load_font_file(const char *path);
+GpuiMenu *gpui_menu_new(const char *name);
+void gpui_menu_add_action(GpuiMenu *menu, const char *name, uint64_t action_id, bool checked, bool disabled);
+void gpui_menu_add_separator(GpuiMenu *menu);
+void gpui_menu_add_submenu(GpuiMenu *parent, GpuiMenu *submenu);
+void gpui_menu_free(GpuiMenu *menu);
+int32_t gpui_app_set_menus(GpuiMenu *const *menus, size_t count);
+int32_t gpui_prompt_open_paths(uint64_t request_id, bool files, bool directories, bool multiple, const char *prompt);
+int32_t gpui_prompt_save_path(uint64_t request_id, const char *directory, const char *suggested_name);
+int32_t gpui_window_prompt(uint64_t window_id, uint64_t request_id, uint32_t level,
+                           const char *message, const char *detail, const char *buttons_newline_sep);
 
 /* Windows & URLs */
 uint64_t gpui_open_window(const GpuiWindowOptions *opts, uint64_t view_id);
 int32_t gpui_window_close(uint64_t window_id);
 int32_t gpui_window_set_title(uint64_t window_id, const char *title);
+int32_t gpui_window_set_observers(uint64_t window_id, uint64_t on_appearance_cb, uint64_t on_bounds_cb);
 int32_t gpui_window_toggle_fullscreen(uint64_t window_id);
 int32_t gpui_window_minimize(uint64_t window_id);
 int32_t gpui_window_zoom(uint64_t window_id);
@@ -340,6 +367,9 @@ void gpui_node_tab_index(GpuiNode *node, ptrdiff_t index);
 
 /* Appearance */
 void gpui_node_bg(GpuiNode *node, float r, float g, float b, float a);
+void gpui_node_bg_gradient(GpuiNode *node, float angle,
+                           float from_r, float from_g, float from_b, float from_a, float from_pct,
+                           float to_r, float to_g, float to_b, float to_a, float to_pct);
 void gpui_node_text_color(GpuiNode *node, float r, float g, float b, float a);
 void gpui_node_border_width(GpuiNode *node, float top, float right, float bottom, float left);
 void gpui_node_border_color(GpuiNode *node, float r, float g, float b, float a);
@@ -378,6 +408,7 @@ void gpui_node_on_key_up(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_modifiers_changed(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_scroll(GpuiNode *node, uint64_t callback_id);
 void gpui_node_on_bounds(GpuiNode *node, uint64_t callback_id);
+void gpui_node_on_file_drop(GpuiNode *node, uint64_t callback_id);
 
 #ifdef __cplusplus
 }

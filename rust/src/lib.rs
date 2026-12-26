@@ -10,10 +10,12 @@ pub mod style;
 pub mod text;
 pub mod view;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -21,29 +23,47 @@ use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, KeyDownEvent, KeyUpEvent,
-    Keystroke, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
-    ScrollEvent, ScrollSource, TaskExt, TitlebarOptions, TouchPhase, UniformListScrollHandle,
-    WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, KeyDownEvent,
+    KeyUpEvent, Keystroke, Menu, MenuItem, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, PlatformInput, PromptLevel, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, TaskExt, TitlebarOptions, TouchPhase, UniformListScrollHandle, WeakEntity,
+    Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::canvas::CanvasCommand;
 use crate::events::{
-    CallbackTable, GpuiDispatchCallback, GpuiEventCallback, GpuiListItemCallback,
-    GpuiReadyCallback, GpuiRenderCallback, GpuiTimerCallback, GpuiViewDropCallback,
-    GpuiWindowCloseCallback, appearance_to_u32, bits_to_modifiers, callbacks, set_callbacks,
-    set_extra_callbacks, u32_to_mouse_button,
+    CallbackTable, GpuiDialogCallback, GpuiDispatchCallback, GpuiEventCallback,
+    GpuiListItemCallback, GpuiListRangeBeginCallback, GpuiReadyCallback, GpuiRenderCallback,
+    GpuiTimerCallback, GpuiViewDropCallback, GpuiWindowCloseCallback, appearance_to_u32,
+    bits_to_modifiers, callbacks, invoke_dialog_callback, set_callbacks, set_extra_callbacks,
+    u32_to_mouse_button,
 };
 use crate::node::GpuiNode;
 use crate::style::{
-    Align, Corners, Edges, FlexDir, GpuiLength, GpuiRgba, Inset, Justify, OverflowKind,
-    PositionKind, ShadowKind, cursor_from_u32, font_weight_from_u16, scroll_strategy_from_u32,
-    text_align_from_u32,
+    Align, Corners, Edges, FlexDir, GpuiLength, GpuiRgba, Inset, Justify, LinearGradientSpec,
+    OverflowKind, PositionKind, ShadowKind, cursor_from_u32, font_weight_from_u16,
+    scroll_strategy_from_u32, text_align_from_u32,
 };
 use crate::text::{StyledRunSpec, shape_plain_line};
 use crate::view::LispView;
 
+/// Monotonically incremented whenever the C ABI changes incompatibly.
+pub const GPUI_FFI_ABI_VERSION: u32 = 2;
+
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+/// Dynamic GPUI action carrying a Common Lisp callback/action ID for native menus.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = cl_gpui, no_json)]
+pub struct LispMenuAction {
+    pub action_id: u64,
+}
+
+/// Opaque C-ABI builder handle for native application menus (`gpui::Menu`).
+pub struct GpuiMenu {
+    name: String,
+    items: Vec<MenuItem>,
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -58,11 +78,14 @@ thread_local! {
 struct RuntimeRegistry {
     views: HashMap<u64, WeakEntity<LispView>>,
     windows: HashMap<u64, AnyWindowHandle>,
+    window_root_views: HashMap<u64, u64>,
     list_scroll_handles: HashMap<String, UniformListScrollHandle>,
+    view_lists: HashMap<u64, HashSet<String>>,
     active_timers: HashSet<u64>,
     pending_text_input: HashMap<u64, (bool, Option<u64>)>,
     pending_ime_bounds: HashMap<u64, Bounds<gpui::Pixels>>,
     pending_focus_cbs: HashMap<u64, (Option<u64>, Option<u64>)>,
+    pending_window_observers: HashMap<u64, (Option<u64>, Option<u64>)>,
 }
 
 static COMMAND_TX: Mutex<Option<Sender<AppCommand>>> = Mutex::new(None);
@@ -97,6 +120,37 @@ pub(crate) fn unregister_view_entity(view_id: u64) {
         reg.pending_text_input.remove(&view_id);
         reg.pending_ime_bounds.remove(&view_id);
         reg.pending_focus_cbs.remove(&view_id);
+        if let Some(old_lists) = reg.view_lists.remove(&view_id) {
+            evict_unused_list_handles(&mut reg, old_lists);
+        }
+    });
+}
+
+fn evict_unused_list_handles(reg: &mut RuntimeRegistry, candidates: HashSet<String>) {
+    for list_id in candidates {
+        let still_used = reg.view_lists.values().any(|set| set.contains(&list_id));
+        if !still_used {
+            reg.list_scroll_handles.remove(&list_id);
+        }
+    }
+}
+
+pub(crate) fn sync_view_lists(view_id: u64, next_lists: HashSet<String>) {
+    RUNTIME_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let removed: HashSet<String> = reg
+            .view_lists
+            .get(&view_id)
+            .map(|prev| prev.difference(&next_lists).cloned().collect())
+            .unwrap_or_default();
+        if next_lists.is_empty() {
+            reg.view_lists.remove(&view_id);
+        } else {
+            reg.view_lists.insert(view_id, next_lists);
+        }
+        if !removed.is_empty() {
+            evict_unused_list_handles(&mut reg, removed);
+        }
     });
 }
 
@@ -113,7 +167,7 @@ pub(crate) fn register_list_scroll_handle(
     })
 }
 
-fn apply_pending_view_config(view_id: u64, view: &mut LispView) {
+pub(crate) fn apply_pending_view_config(view_id: u64, view: &mut LispView) {
     RUNTIME_REGISTRY.with(|reg| {
         let mut reg = reg.borrow_mut();
         if let Some((enabled, cb_id)) = reg.pending_text_input.remove(&view_id) {
@@ -129,6 +183,35 @@ fn apply_pending_view_config(view_id: u64, view: &mut LispView) {
         }
     });
 }
+
+fn apply_pending_window_observers(window_id: u64, view: &mut LispView) {
+    RUNTIME_REGISTRY.with(|reg| {
+        if let Some((on_app, on_bounds)) =
+            reg.borrow_mut().pending_window_observers.remove(&window_id)
+        {
+            view.on_appearance_cb = on_app;
+            view.on_window_bounds_cb = on_bounds;
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn app_read_primary(app: &App) -> Option<ClipboardItem> {
+    app.read_from_primary()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn app_read_primary(_app: &App) -> Option<ClipboardItem> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn app_write_primary(app: &App, item: ClipboardItem) {
+    app.write_to_primary(item);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn app_write_primary(_app: &App, _item: ClipboardItem) {}
 
 #[derive(Debug)]
 struct OwnedWindowOptions {
@@ -155,6 +238,11 @@ enum AppCommand {
         window_id: u64,
         title: String,
     },
+    SetWindowObservers {
+        window_id: u64,
+        on_appearance_cb: Option<u64>,
+        on_bounds_cb: Option<u64>,
+    },
     WindowToggleFullscreen {
         window_id: u64,
     },
@@ -166,6 +254,33 @@ enum AppCommand {
     },
     OpenUrl {
         url: String,
+    },
+    AddFonts {
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    SetMenus {
+        menus: Vec<Menu>,
+    },
+    PromptOpenPaths {
+        request_id: u64,
+        files: bool,
+        directories: bool,
+        multiple: bool,
+        prompt: Option<String>,
+    },
+    PromptSavePath {
+        request_id: u64,
+        directory: PathBuf,
+        suggested_name: Option<String>,
+    },
+    WindowPrompt {
+        window_id: u64,
+        request_id: u64,
+        level: u32,
+        message: String,
+        detail: Option<String>,
+        buttons: Vec<String>,
     },
     FocusView {
         window_id: u64,
@@ -208,7 +323,7 @@ enum AppCommand {
     TimerCancel {
         timer_id: u64,
     },
-    // Synchronous queries (used when called from a background/REPL thread)
+    // Synchronous queries
     QueryWindowBounds {
         window_id: u64,
         reply: mpsc::Sender<Option<(f32, f32, f32, f32)>>,
@@ -398,6 +513,14 @@ fn lookup_window_handle(window_id: u64) -> Option<AnyWindowHandle> {
     })
 }
 
+fn prompt_level_from_u32(v: u32) -> PromptLevel {
+    match v {
+        1 => PromptLevel::Warning,
+        2 => PromptLevel::Critical,
+        _ => PromptLevel::Info,
+    }
+}
+
 fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
     match cmd {
         AppCommand::OpenWindow {
@@ -439,6 +562,7 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                     let entity = cx.new(|cx| {
                         let mut view = LispView::new(view_id, window_id, window, cx);
                         apply_pending_view_config(view_id, &mut view);
+                        apply_pending_window_observers(window_id, &mut view);
                         view
                     });
                     let weak = entity.downgrade();
@@ -447,10 +571,14 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                         let mut reg = reg.borrow_mut();
                         reg.views.insert(view_id, weak);
                         reg.windows.insert(window_id, handle);
+                        reg.window_root_views.insert(window_id, view_id);
                     });
                     window.on_window_should_close(cx, move |_window, _cx| {
                         RUNTIME_REGISTRY.with(|reg| {
-                            reg.borrow_mut().windows.remove(&window_id);
+                            let mut reg = reg.borrow_mut();
+                            reg.windows.remove(&window_id);
+                            reg.window_root_views.remove(&window_id);
+                            reg.pending_window_observers.remove(&window_id);
                         });
                         if let Some(cb) = callbacks().window_close {
                             cb(window_id);
@@ -464,7 +592,12 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             false
         }
         AppCommand::CloseWindow { window_id } => {
-            let handle = RUNTIME_REGISTRY.with(|reg| reg.borrow_mut().windows.remove(&window_id));
+            let handle = RUNTIME_REGISTRY.with(|reg| {
+                let mut reg = reg.borrow_mut();
+                reg.window_root_views.remove(&window_id);
+                reg.pending_window_observers.remove(&window_id);
+                reg.windows.remove(&window_id)
+            });
             if let Some(handle) = handle {
                 let _ = handle.update(cx, |_, window, _| {
                     window.remove_window();
@@ -479,6 +612,31 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             if let Some(handle) = lookup_window_handle(window_id) {
                 let _ = handle.update(cx, |_, window, _| {
                     window.set_window_title(&title);
+                });
+            }
+            false
+        }
+        AppCommand::SetWindowObservers {
+            window_id,
+            on_appearance_cb,
+            on_bounds_cb,
+        } => {
+            let root_weak = RUNTIME_REGISTRY.with(|reg| {
+                let reg = reg.borrow();
+                reg.window_root_views
+                    .get(&window_id)
+                    .and_then(|vid| reg.views.get(vid).cloned())
+            });
+            if let Some(weak) = root_weak {
+                let _ = weak.update(cx, |view, _| {
+                    view.on_appearance_cb = on_appearance_cb;
+                    view.on_window_bounds_cb = on_bounds_cb;
+                });
+            } else {
+                RUNTIME_REGISTRY.with(|reg| {
+                    reg.borrow_mut()
+                        .pending_window_observers
+                        .insert(window_id, (on_appearance_cb, on_bounds_cb));
                 });
             }
             false
@@ -509,6 +667,122 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
         }
         AppCommand::OpenUrl { url } => {
             cx.update(|app| app.open_url(&url));
+            false
+        }
+        AppCommand::AddFonts { bytes, reply } => {
+            let res = cx.update(|app| {
+                app.text_system()
+                    .add_fonts(vec![Cow::Owned(bytes)])
+                    .map_err(|e| e.to_string())
+            });
+            let _ = reply.send(res);
+            false
+        }
+        AppCommand::SetMenus { menus } => {
+            cx.update(|app| app.set_menus(menus));
+            false
+        }
+        AppCommand::PromptOpenPaths {
+            request_id,
+            files,
+            directories,
+            multiple,
+            prompt,
+        } => {
+            let rx = cx.update(|app| {
+                app.prompt_for_paths(PathPromptOptions {
+                    files,
+                    directories,
+                    multiple,
+                    prompt: prompt.map(SharedString::from),
+                })
+            });
+            cx.spawn(async move |_cx: &mut AsyncApp| match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    let joined = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    invoke_dialog_callback(request_id, 0, -1, Some(&joined));
+                }
+                Ok(Ok(None)) => {
+                    invoke_dialog_callback(request_id, 1, -1, None);
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    invoke_dialog_callback(request_id, -1, -1, Some(&msg));
+                }
+                Err(_) => {
+                    invoke_dialog_callback(request_id, 1, -1, None);
+                }
+            })
+            .detach();
+            false
+        }
+        AppCommand::PromptSavePath {
+            request_id,
+            directory,
+            suggested_name,
+        } => {
+            let rx = cx
+                .update(|app| app.prompt_for_new_path(&directory, suggested_name.as_deref()));
+            cx.spawn(async move |_cx: &mut AsyncApp| match rx.await {
+                Ok(Ok(Some(path))) => {
+                    let s = path.to_string_lossy().into_owned();
+                    invoke_dialog_callback(request_id, 0, -1, Some(&s));
+                }
+                Ok(Ok(None)) => {
+                    invoke_dialog_callback(request_id, 1, -1, None);
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    invoke_dialog_callback(request_id, -1, -1, Some(&msg));
+                }
+                Err(_) => {
+                    invoke_dialog_callback(request_id, 1, -1, None);
+                }
+            })
+            .detach();
+            false
+        }
+        AppCommand::WindowPrompt {
+            window_id,
+            request_id,
+            level,
+            message,
+            detail,
+            buttons,
+        } => {
+            if let Some(handle) = lookup_window_handle(window_id) {
+                let rx = handle
+                    .update(cx, |_, window, cx| {
+                        let answers: Vec<&str> = if buttons.is_empty() {
+                            vec!["OK"]
+                        } else {
+                            buttons.iter().map(String::as_str).collect()
+                        };
+                        window.prompt(
+                            prompt_level_from_u32(level),
+                            &message,
+                            detail.as_deref(),
+                            &answers,
+                            cx,
+                        )
+                    })
+                    .ok();
+                if let Some(rx) = rx {
+                    cx.spawn(async move |_cx: &mut AsyncApp| match rx.await {
+                        Ok(choice) => invoke_dialog_callback(request_id, 0, choice as i64, None),
+                        Err(_) => invoke_dialog_callback(request_id, 1, -1, None),
+                    })
+                    .detach();
+                } else {
+                    invoke_dialog_callback(request_id, -1, -1, Some("Window unavailable"));
+                }
+            } else {
+                invoke_dialog_callback(request_id, -1, -1, Some("Window not found"));
+            }
             false
         }
         AppCommand::FocusView { window_id, view_id } => {
@@ -811,7 +1085,7 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
         AppCommand::ClipboardRead { primary, reply } => {
             let res = cx.update(|app| {
                 let item = if primary {
-                    app.read_from_primary()
+                    app_read_primary(app)
                 } else {
                     app.read_from_clipboard()
                 };
@@ -824,7 +1098,7 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             cx.update(|app| {
                 let item = ClipboardItem::new_string(text);
                 if primary {
-                    app.write_to_primary(item);
+                    app_write_primary(app, item);
                 } else {
                     app.write_to_clipboard(item);
                 }
@@ -1000,11 +1274,14 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                 let mut reg = reg.borrow_mut();
                 reg.views.clear();
                 reg.windows.clear();
+                reg.window_root_views.clear();
                 reg.list_scroll_handles.clear();
+                reg.view_lists.clear();
                 reg.active_timers.clear();
                 reg.pending_text_input.clear();
                 reg.pending_ime_bounds.clear();
                 reg.pending_focus_cbs.clear();
+                reg.pending_window_observers.clear();
             });
             cx.update(|app| app.quit());
             true
@@ -1019,6 +1296,11 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_version() -> *const c_char {
     VERSION_CSTR.as_ptr().cast::<c_char>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_abi_version() -> u32 {
+    GPUI_FFI_ABI_VERSION
 }
 
 #[unsafe(no_mangle)]
@@ -1057,7 +1339,9 @@ pub extern "C" fn gpui_set_callbacks(
             view_drop: view_drop_cb,
             window_close: window_close_cb,
             list_item: existing.list_item,
+            list_range_begin: existing.list_range_begin,
             timer: existing.timer,
+            dialog: existing.dialog,
         });
         0
     })
@@ -1066,10 +1350,12 @@ pub extern "C" fn gpui_set_callbacks(
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_set_extra_callbacks(
     list_item_cb: Option<GpuiListItemCallback>,
+    list_range_begin_cb: Option<GpuiListRangeBeginCallback>,
     timer_cb: Option<GpuiTimerCallback>,
+    dialog_cb: Option<GpuiDialogCallback>,
 ) -> i32 {
     ffi_guard(-1, || {
-        set_extra_callbacks(list_item_cb, timer_cb);
+        set_extra_callbacks(list_item_cb, list_range_begin_cb, timer_cb, dialog_cb);
         0
     })
 }
@@ -1089,6 +1375,12 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
         };
 
         app.run(move |cx| {
+            cx.on_action(|action: &LispMenuAction, _cx| {
+                if let Some(cb) = callbacks().dispatch {
+                    cb(action.action_id);
+                }
+            });
+
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Ok(cmd) = rx.recv().await {
                     if handle_command(cmd, cx, headless) {
@@ -1114,11 +1406,14 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
             let mut reg = reg.borrow_mut();
             reg.views.clear();
             reg.windows.clear();
+            reg.window_root_views.clear();
             reg.list_scroll_handles.clear();
+            reg.view_lists.clear();
             reg.active_timers.clear();
             reg.pending_text_input.clear();
             reg.pending_ime_bounds.clear();
             reg.pending_focus_cbs.clear();
+            reg.pending_window_observers.clear();
         });
         0
     })
@@ -1128,6 +1423,235 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
 pub extern "C" fn gpui_app_quit() -> i32 {
     ffi_guard(-1, || send_command(AppCommand::Quit))
 }
+
+// ---------------------------------------------------------------------------
+// Fonts, Menus & Dialogs
+// ---------------------------------------------------------------------------
+
+fn register_font_bytes(bytes: Vec<u8>) -> i32 {
+    if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+        let app = unsafe { &*app_ptr };
+        return match app.text_system().add_fonts(vec![Cow::Owned(bytes)]) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(format!("add_fonts failed: {e}"));
+                -1
+            }
+        };
+    }
+    let (reply, rx) = mpsc::channel();
+    if send_command(AppCommand::AddFonts { bytes, reply }) != 0 {
+        return -1;
+    }
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("Timed out waiting for font registration");
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_add_font_bytes(data: *const u8, len: usize) -> i32 {
+    ffi_guard(-1, || {
+        if data.is_null() || len == 0 {
+            set_last_error("gpui_add_font_bytes: empty font buffer");
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        register_font_bytes(slice.to_vec())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_load_font_file(path: *const c_char) -> i32 {
+    ffi_guard(-1, || {
+        let Some(path_str) = (unsafe { cstr_to_string(path) }) else {
+            set_last_error("gpui_load_font_file: null or invalid UTF-8 path");
+            return -1;
+        };
+        match std::fs::read(&path_str) {
+            Ok(bytes) => register_font_bytes(bytes),
+            Err(e) => {
+                set_last_error(format!("Failed to read font file {path_str}: {e}"));
+                -1
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_menu_new(name: *const c_char) -> *mut GpuiMenu {
+    ffi_guard(ptr::null_mut(), || {
+        let name = unsafe { cstr_to_string(name) }.unwrap_or_default();
+        Box::into_raw(Box::new(GpuiMenu {
+            name,
+            items: Vec::new(),
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_menu_add_action(
+    menu: *mut GpuiMenu,
+    name: *const c_char,
+    action_id: u64,
+    checked: bool,
+    disabled: bool,
+) {
+    ffi_guard((), || {
+        if menu.is_null() {
+            return;
+        }
+        let m = unsafe { &mut *menu };
+        let label = unsafe { cstr_to_string(name) }.unwrap_or_default();
+        m.items.push(MenuItem::Action {
+            name: SharedString::from(label),
+            action: Box::new(LispMenuAction { action_id }),
+            os_action: None,
+            checked,
+            disabled,
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_menu_add_separator(menu: *mut GpuiMenu) {
+    ffi_guard((), || {
+        if menu.is_null() {
+            return;
+        }
+        let m = unsafe { &mut *menu };
+        m.items.push(MenuItem::Separator);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_menu_add_submenu(parent: *mut GpuiMenu, submenu: *mut GpuiMenu) {
+    ffi_guard((), || {
+        if parent.is_null() || submenu.is_null() {
+            return;
+        }
+        let sub = unsafe { Box::from_raw(submenu) };
+        let p = unsafe { &mut *parent };
+        p.items.push(MenuItem::Submenu(Menu {
+            name: SharedString::from(sub.name),
+            items: sub.items,
+            disabled: false,
+        }));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_menu_free(menu: *mut GpuiMenu) {
+    ffi_guard((), || {
+        if !menu.is_null() {
+            unsafe {
+                drop(Box::from_raw(menu));
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_app_set_menus(menus: *const *mut GpuiMenu, count: usize) -> i32 {
+    ffi_guard(-1, || {
+        let mut owned = Vec::with_capacity(count);
+        if !menus.is_null() {
+            let slice = unsafe { std::slice::from_raw_parts(menus, count) };
+            for &ptr in slice {
+                if !ptr.is_null() {
+                    let m = unsafe { Box::from_raw(ptr) };
+                    owned.push(Menu {
+                        name: SharedString::from(m.name),
+                        items: m.items,
+                        disabled: false,
+                    });
+                }
+            }
+        }
+        send_command(AppCommand::SetMenus { menus: owned })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_prompt_open_paths(
+    request_id: u64,
+    files: bool,
+    directories: bool,
+    multiple: bool,
+    prompt: *const c_char,
+) -> i32 {
+    ffi_guard(-1, || {
+        let prompt = unsafe { cstr_to_string(prompt) };
+        send_command(AppCommand::PromptOpenPaths {
+            request_id,
+            files,
+            directories,
+            multiple,
+            prompt,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_prompt_save_path(
+    request_id: u64,
+    directory: *const c_char,
+    suggested_name: *const c_char,
+) -> i32 {
+    ffi_guard(-1, || {
+        let dir = unsafe { cstr_to_string(directory) }
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested_name = unsafe { cstr_to_string(suggested_name) };
+        send_command(AppCommand::PromptSavePath {
+            request_id,
+            directory: dir,
+            suggested_name,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_window_prompt(
+    window_id: u64,
+    request_id: u64,
+    level: u32,
+    message: *const c_char,
+    detail: *const c_char,
+    buttons_newline_sep: *const c_char,
+) -> i32 {
+    ffi_guard(-1, || {
+        let message = unsafe { cstr_to_string(message) }.unwrap_or_default();
+        let detail = unsafe { cstr_to_string(detail) };
+        let buttons = unsafe { cstr_to_string(buttons_newline_sep) }
+            .map(|s| {
+                s.split('\n')
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        send_command(AppCommand::WindowPrompt {
+            window_id,
+            request_id,
+            level,
+            message,
+            detail,
+            buttons,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Windows, Views, Focus, Lists & Timers
+// ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_open_window(opts: *const GpuiWindowOptions, view_id: u64) -> u64 {
@@ -1185,6 +1709,21 @@ pub unsafe extern "C" fn gpui_window_set_title(window_id: u64, title: *const c_c
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gpui_window_set_observers(
+    window_id: u64,
+    on_appearance_cb: u64,
+    on_bounds_cb: u64,
+) -> i32 {
+    ffi_guard(-1, || {
+        send_command(AppCommand::SetWindowObservers {
+            window_id,
+            on_appearance_cb: (on_appearance_cb != 0).then_some(on_appearance_cb),
+            on_bounds_cb: (on_bounds_cb != 0).then_some(on_bounds_cb),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_window_toggle_fullscreen(window_id: u64) -> i32 {
     ffi_guard(-1, || {
         send_command(AppCommand::WindowToggleFullscreen { window_id })
@@ -1229,11 +1768,7 @@ pub extern "C" fn gpui_view_set_text_input(
         send_command(AppCommand::ViewSetTextInput {
             view_id,
             enabled,
-            callback_id: if callback_id == 0 {
-                None
-            } else {
-                Some(callback_id)
-            },
+            callback_id: (callback_id != 0).then_some(callback_id),
         })
     })
 }
@@ -1266,16 +1801,8 @@ pub extern "C" fn gpui_view_set_focus_callbacks(
     ffi_guard(-1, || {
         send_command(AppCommand::ViewSetFocusCallbacks {
             view_id,
-            on_focus_cb: if on_focus_cb == 0 {
-                None
-            } else {
-                Some(on_focus_cb)
-            },
-            on_blur_cb: if on_blur_cb == 0 {
-                None
-            } else {
-                Some(on_blur_cb)
-            },
+            on_focus_cb: (on_focus_cb != 0).then_some(on_focus_cb),
+            on_blur_cb: (on_blur_cb != 0).then_some(on_blur_cb),
         })
     })
 }
@@ -1601,7 +2128,7 @@ fn clipboard_read_impl(primary: bool) -> *mut c_char {
     let text = if let Some((_, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
         let app = unsafe { &*app_ptr };
         let item = if primary {
-            app.read_from_primary()
+            app_read_primary(app)
         } else {
             app.read_from_clipboard()
         };
@@ -1625,7 +2152,7 @@ fn clipboard_write_impl(primary: bool, text: String) -> i32 {
         let app = unsafe { &*app_ptr };
         let item = ClipboardItem::new_string(text);
         if primary {
-            app.write_to_primary(item);
+            app_write_primary(app, item);
         } else {
             app.write_to_clipboard(item);
         }
@@ -2026,7 +2553,6 @@ pub unsafe extern "C" fn gpui_canvas_draw_text(
     });
 }
 
-/// Append a styled run onto the most recently added `DrawText` command on `node`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_canvas_draw_text_add_run(
     node: *mut GpuiNode,
@@ -2184,7 +2710,7 @@ pub unsafe extern "C" fn gpui_node_child(parent: *mut GpuiNode, child: *mut Gpui
     });
 }
 
-// Layout & Flex / Grid
+// Layout, Flex & Grid
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_flex(node: *mut GpuiNode, enabled: bool) {
@@ -2358,7 +2884,7 @@ pub unsafe extern "C" fn gpui_node_max_height(node: *mut GpuiNode, tag: u8, valu
     });
 }
 
-// Spacing
+// Spacing & Positioning
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_padding(
@@ -2399,8 +2925,6 @@ pub unsafe extern "C" fn gpui_node_margin(
         });
     });
 }
-
-// Positioning & Layering
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_node_position(node: *mut GpuiNode, pos: u32) {
@@ -2453,6 +2977,44 @@ pub unsafe extern "C" fn gpui_node_tab_index(node: *mut GpuiNode, index: isize) 
 pub unsafe extern "C" fn gpui_node_bg(node: *mut GpuiNode, r: f32, g: f32, b: f32, a: f32) {
     ffi_guard((), || unsafe {
         with_style(node, |s| s.bg = Some(GpuiRgba { r, g, b, a }));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_bg_gradient(
+    node: *mut GpuiNode,
+    angle: f32,
+    from_r: f32,
+    from_g: f32,
+    from_b: f32,
+    from_a: f32,
+    from_pct: f32,
+    to_r: f32,
+    to_g: f32,
+    to_b: f32,
+    to_a: f32,
+    to_pct: f32,
+) {
+    ffi_guard((), || unsafe {
+        with_style(node, |s| {
+            s.bg_gradient = Some(LinearGradientSpec {
+                angle,
+                from: GpuiRgba {
+                    r: from_r,
+                    g: from_g,
+                    b: from_b,
+                    a: from_a,
+                },
+                from_pct,
+                to: GpuiRgba {
+                    r: to_r,
+                    g: to_g,
+                    b: to_b,
+                    a: to_a,
+                },
+                to_pct,
+            });
+        });
     });
 }
 
@@ -2736,17 +3298,38 @@ pub unsafe extern "C" fn gpui_node_on_bounds(node: *mut GpuiNode, callback_id: u
     });
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_node_on_file_drop(node: *mut GpuiNode, callback_id: u64) {
+    ffi_guard((), || unsafe {
+        with_events(node, |e| e.on_file_drop = Some(callback_id));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CStr;
 
     #[test]
-    fn version_is_valid_utf8() {
+    fn version_and_abi_are_valid() {
         let ptr = gpui_version();
         assert!(!ptr.is_null());
         let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
         assert!(!s.is_empty());
+        assert_eq!(gpui_abi_version(), GPUI_FFI_ABI_VERSION);
+    }
+
+    #[test]
+    fn menu_c_api_roundtrip_and_free() {
+        unsafe {
+            let file = gpui_menu_new(c"File".as_ptr());
+            gpui_menu_add_action(file, c"Open".as_ptr(), 1, false, false);
+            gpui_menu_add_separator(file);
+            let sub = gpui_menu_new(c"Recent".as_ptr());
+            gpui_menu_add_action(sub, c"README.md".as_ptr(), 2, true, false);
+            gpui_menu_add_submenu(file, sub);
+            gpui_menu_free(file);
+        }
     }
 
     #[test]
@@ -2756,38 +3339,16 @@ mod tests {
             assert!(!root.is_null());
             gpui_node_flex_direction(root, 1);
             gpui_node_gap(root, 12.0);
-            gpui_node_bg(root, 0.2, 0.3, 0.4, 1.0);
+            gpui_node_bg_gradient(
+                root, 90.0, 0.1, 0.2, 0.3, 1.0, 0.0, 0.4, 0.5, 0.6, 1.0, 1.0,
+            );
+            gpui_node_on_file_drop(root, 99);
             gpui_node_width(root, 1, 500.0);
 
             let st = gpui_node_styled_text(c"hello world".as_ptr(), ptr::null(), 1.0, 1.0, 1.0, 1.0);
             gpui_styled_text_add_run(
-                st,
-                5,
-                1.0,
-                0.5,
-                0.2,
-                1.0,
-                false,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                ptr::null(),
-                700,
-                1,
-                true,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                true,
-                1.5,
-                false,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
+                st, 5, 1.0, 0.5, 0.2, 1.0, false, 0.0, 0.0, 0.0, 0.0, ptr::null(), 700, 1, true,
+                1.0, 0.0, 0.0, 1.0, true, 1.5, false, 0.0, 0.0, 0.0, 0.0, 0.0,
             );
             gpui_node_child(root, st);
 

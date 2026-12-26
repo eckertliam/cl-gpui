@@ -45,13 +45,26 @@
   (appearance :light :type keyword)
   (key nil :type (or null string))
   (key-char nil :type (or null string))
-  (text nil :type (or null string)))
+  (text nil :type (or null string))
+  (paths nil :type list))
 
 (defun shift-p (ev) (not (null (member :shift (event-modifiers ev)))))
 (defun control-p (ev) (not (null (member :control (event-modifiers ev)))))
 (defun alt-p (ev) (not (null (member :alt (event-modifiers ev)))))
 (defun platform-p (ev) (not (null (member :platform (event-modifiers ev)))))
 (defun function-p (ev) (not (null (member :function (event-modifiers ev)))))
+
+(defun %split-nonempty-lines (text)
+  (when (and text (plusp (length text)))
+    (let ((result nil)
+          (start 0)
+          (len (length text)))
+      (loop for i from 0 to len
+            when (or (= i len) (char= (char text i) #\Newline))
+              do (when (> i start)
+                   (push (subseq text start i) result))
+                 (setf start (1+ i)))
+      (nreverse result))))
 
 (defun %decode-event-kind (code)
   (case code
@@ -70,6 +83,7 @@
     (#.cl-gpui.ffi:+event-text-input+ :text-input)
     (#.cl-gpui.ffi:+event-text-mark+ :text-mark)
     (#.cl-gpui.ffi:+event-appearance-changed+ :appearance-changed)
+    (#.cl-gpui.ffi:+event-file-drop+ :file-drop)
     (otherwise :unknown)))
 
 (defun %decode-button (code)
@@ -140,33 +154,37 @@
                              cl-gpui.ffi::key-char
                              cl-gpui.ffi::text)
                             ptr (:struct cl-gpui.ffi:gpui-event-t))
-    (make-event
-     :kind (%decode-event-kind cl-gpui.ffi::kind)
-     :x cl-gpui.ffi::x
-     :y cl-gpui.ffi::y
-     :delta-x cl-gpui.ffi::delta-x
-     :delta-y cl-gpui.ffi::delta-y
-     :button (%decode-button cl-gpui.ffi::button)
-     :click-count cl-gpui.ffi::click-count
-     :modifiers (%decode-modifiers cl-gpui.ffi::modifiers)
-     :hovered-p (not (zerop cl-gpui.ffi::hovered))
-     :is-held-p (not (zerop cl-gpui.ffi::is-held))
-     :prefer-character-input-p (not (zerop cl-gpui.ffi::prefer-character-input))
-     :scroll-is-lines-p (not (zerop cl-gpui.ffi::scroll-is-lines))
-     :scroll-phase (%decode-scroll-phase cl-gpui.ffi::scroll-phase)
-     :bounds-x cl-gpui.ffi::bounds-x
-     :bounds-y cl-gpui.ffi::bounds-y
-     :bounds-width cl-gpui.ffi::bounds-w
-     :bounds-height cl-gpui.ffi::bounds-h
-     :range-start (unless (minusp cl-gpui.ffi::range-start) cl-gpui.ffi::range-start)
-     :range-end (unless (minusp cl-gpui.ffi::range-end) cl-gpui.ffi::range-end)
-     :appearance (%decode-appearance cl-gpui.ffi::appearance)
-     :key (unless (cffi:null-pointer-p cl-gpui.ffi::key)
-            (cffi:foreign-string-to-lisp cl-gpui.ffi::key :encoding :utf-8))
-     :key-char (unless (cffi:null-pointer-p cl-gpui.ffi::key-char)
-                 (cffi:foreign-string-to-lisp cl-gpui.ffi::key-char :encoding :utf-8))
-     :text (unless (cffi:null-pointer-p cl-gpui.ffi::text)
-             (cffi:foreign-string-to-lisp cl-gpui.ffi::text :encoding :utf-8)))))
+    (let* ((kind (%decode-event-kind cl-gpui.ffi::kind))
+           (text (unless (cffi:null-pointer-p cl-gpui.ffi::text)
+                   (cffi:foreign-string-to-lisp cl-gpui.ffi::text :encoding :utf-8))))
+      (make-event
+       :kind kind
+       :x cl-gpui.ffi::x
+       :y cl-gpui.ffi::y
+       :delta-x cl-gpui.ffi::delta-x
+       :delta-y cl-gpui.ffi::delta-y
+       :button (%decode-button cl-gpui.ffi::button)
+       :click-count cl-gpui.ffi::click-count
+       :modifiers (%decode-modifiers cl-gpui.ffi::modifiers)
+       :hovered-p (not (zerop cl-gpui.ffi::hovered))
+       :is-held-p (not (zerop cl-gpui.ffi::is-held))
+       :prefer-character-input-p (not (zerop cl-gpui.ffi::prefer-character-input))
+       :scroll-is-lines-p (not (zerop cl-gpui.ffi::scroll-is-lines))
+       :scroll-phase (%decode-scroll-phase cl-gpui.ffi::scroll-phase)
+       :bounds-x cl-gpui.ffi::bounds-x
+       :bounds-y cl-gpui.ffi::bounds-y
+       :bounds-width cl-gpui.ffi::bounds-w
+       :bounds-height cl-gpui.ffi::bounds-h
+       :range-start (unless (minusp cl-gpui.ffi::range-start) cl-gpui.ffi::range-start)
+       :range-end (unless (minusp cl-gpui.ffi::range-end) cl-gpui.ffi::range-end)
+       :appearance (%decode-appearance cl-gpui.ffi::appearance)
+       :key (unless (cffi:null-pointer-p cl-gpui.ffi::key)
+              (cffi:foreign-string-to-lisp cl-gpui.ffi::key :encoding :utf-8))
+       :key-char (unless (cffi:null-pointer-p cl-gpui.ffi::key-char)
+                   (cffi:foreign-string-to-lisp cl-gpui.ffi::key-char :encoding :utf-8))
+       :text text
+       :paths (when (eq kind :file-drop)
+                (%split-nonempty-lines text))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pure-Lisp Element Tree Representation
@@ -421,7 +439,18 @@ subtree caching so unchanged sibling views are skipped during parent redraws."
               (:tab-index (cl-gpui.ffi:%gpui-node-tab-index ptr val))
 
               ;; Appearance
-              ((:bg :background) (%apply-color-fn #'cl-gpui.ffi:%gpui-node-bg ptr val))
+              ((:bg :background)
+               (if (typep val 'linear-gradient-spec)
+                   (let ((from (linear-gradient-spec-from val))
+                         (to (linear-gradient-spec-to val)))
+                     (cl-gpui.ffi:%gpui-node-bg-gradient
+                      ptr
+                      (linear-gradient-spec-angle val)
+                      (color-r from) (color-g from) (color-b from) (color-a from)
+                      (linear-gradient-spec-from-pct val)
+                      (color-r to) (color-g to) (color-b to) (color-a to)
+                      (linear-gradient-spec-to-pct val)))
+                   (%apply-color-fn #'cl-gpui.ffi:%gpui-node-bg ptr val)))
               ((:color :text-color) (%apply-color-fn #'cl-gpui.ffi:%gpui-node-text-color ptr val))
               ((:border :border-width) (setf bw val))
               (:border-t (setf bt val))
@@ -500,6 +529,8 @@ subtree caching so unchanged sibling views are skipped during parent redraws."
                (cl-gpui.ffi:%gpui-node-on-scroll ptr (funcall register-callback val)))
               (:on-bounds
                (cl-gpui.ffi:%gpui-node-on-bounds ptr (funcall register-callback val)))
+              (:on-file-drop
+               (cl-gpui.ffi:%gpui-node-on-file-drop ptr (funcall register-callback val)))
               (otherwise
                (error 'gpui-error :message (format nil "Unknown element property: ~S" key)))))
 

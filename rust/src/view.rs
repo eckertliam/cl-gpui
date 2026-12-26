@@ -1,7 +1,7 @@
 //! GPUI view entity (`LispView`) supporting root and nested CLOS views, per-view focus,
-//! focus/blur subscriptions, and OS IME (`EntityInputHandler`).
+//! focus/blur/window-appearance/window-bounds subscriptions, list handle tracking, and OS IME.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{
@@ -11,11 +11,11 @@ use gpui::{
 };
 
 use crate::events::{
-    GPUI_EVENT_TEXT_INPUT, GPUI_EVENT_TEXT_MARK, callbacks, dispatch_focus_change,
-    dispatch_text_input,
+    GPUI_EVENT_TEXT_INPUT, GPUI_EVENT_TEXT_MARK, callbacks, dispatch_appearance_changed,
+    dispatch_bounds_changed, dispatch_focus_change, dispatch_text_input,
 };
 use crate::node::{GpuiNode, LowerContext};
-use crate::{unregister_view_entity, with_active_context};
+use crate::{sync_view_lists, unregister_view_entity, with_active_context};
 
 pub struct LispView {
     pub view_id: u64,
@@ -28,8 +28,12 @@ pub struct LispView {
     pub marked_text: Option<String>,
     pub on_focus_cb: Option<u64>,
     pub on_blur_cb: Option<u64>,
+    pub on_appearance_cb: Option<u64>,
+    pub on_window_bounds_cb: Option<u64>,
     _focus_sub: Option<Subscription>,
     _blur_sub: Option<Subscription>,
+    _appearance_sub: Option<Subscription>,
+    _bounds_sub: Option<Subscription>,
 }
 
 impl LispView {
@@ -38,6 +42,7 @@ impl LispView {
         window.focus(&focus_handle, cx);
         let mut this = Self::create_inner(view_id, window_id, focus_handle);
         this.install_focus_subscriptions(window, cx);
+        this.install_window_observers(window, cx);
         this
     }
 
@@ -58,8 +63,12 @@ impl LispView {
             marked_text: None,
             on_focus_cb: None,
             on_blur_cb: None,
+            on_appearance_cb: None,
+            on_window_bounds_cb: None,
             _focus_sub: None,
             _blur_sub: None,
+            _appearance_sub: None,
+            _bounds_sub: None,
         }
     }
 
@@ -82,6 +91,42 @@ impl LispView {
                 dispatch_focus_change(cb_id, view_id, window_id, false, window, cx);
             }
         }));
+    }
+
+    pub fn install_window_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._appearance_sub.is_none() {
+            let weak = cx.weak_entity();
+            self._appearance_sub = Some(window.observe_window_appearance(move |window, cx| {
+                let appearance = window.appearance();
+                let info = weak.upgrade().and_then(|ent| {
+                    let v = ent.read(cx);
+                    v.on_appearance_cb.map(|cb| (cb, v.view_id, v.window_id))
+                });
+                if let Some((cb_id, view_id, window_id)) = info {
+                    dispatch_appearance_changed(cb_id, view_id, window_id, appearance, window, cx);
+                }
+            }));
+        }
+        if self._bounds_sub.is_none() {
+            self._bounds_sub = Some(cx.observe_window_bounds(window, |this, window, cx| {
+                if let Some(cb_id) = this.on_window_bounds_cb {
+                    let b = window.bounds();
+                    let view_id = this.view_id;
+                    let window_id = this.window_id;
+                    dispatch_bounds_changed(
+                        cb_id,
+                        view_id,
+                        window_id,
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                        window,
+                        cx,
+                    );
+                }
+            }));
+        }
     }
 
     pub fn trigger_text_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,6 +279,7 @@ impl Render for LispView {
 
         if raw_node.is_null() {
             self.mounted_children.clear();
+            sync_view_lists(view_id, HashSet::new());
             return div()
                 .size_full()
                 .track_focus(&self.focus_handle)
@@ -244,6 +290,7 @@ impl Render for LispView {
         // and ownership was transferred to Rust by `render_cb`.
         let node = unsafe { Box::from_raw(raw_node) };
         let mut next_children = HashMap::new();
+        let mut next_lists = HashSet::new();
         let focus_handle = self.focus_handle.clone();
 
         let rendered = {
@@ -253,15 +300,16 @@ impl Render for LispView {
                 auto_id_counter: 0,
                 existing_children: &mut self.mounted_children,
                 next_children: &mut next_children,
+                next_lists: &mut next_lists,
                 window,
                 cx,
             };
             node.into_any_element(&mut lctx, Some(&focus_handle))
         };
 
-        // Any child views no longer in `next_children` are dropped here,
-        // firing `LispView::drop` -> `view_drop_cb` -> Lisp `on-unmount`.
+        // Drop unmounted children (firing `LispView::drop`) and evict unused list handles.
         self.mounted_children = next_children;
+        sync_view_lists(view_id, next_lists);
 
         if self.text_input_enabled {
             let entity = cx.entity();

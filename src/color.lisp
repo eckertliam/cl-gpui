@@ -136,3 +136,22 @@ Accepts a COLOR, a 24-bit integer (#xRRGGBB), a CSS hex string, or a named color
     (keyword
      (or (gethash spec *named-colors*)
          (error 'gpui-error :message (format nil "Unknown color keyword: ~S" spec))))))
+
+(defstruct (linear-gradient-spec (:constructor %make-linear-gradient-spec))
+  "A two-stop linear gradient specification for element backgrounds."
+  (angle 180.0f0 :type single-float)
+  (from (rgb 0 0 0) :type color)
+  (from-pct 0.0f0 :type single-float)
+  (to (rgb 255 255 255) :type color)
+  (to-pct 1.0f0 :type single-float))
+
+(defun linear-gradient (angle from to &key (from-pct 0.0f0) (to-pct 1.0f0))
+  "Create a two-stop linear gradient background at ANGLE degrees (0 = bottom-to-top,
+90 = left-to-right, 180 = top-to-bottom), interpolating from color FROM at FROM-PCT
+to color TO at TO-PCT (both percentages in [0.0, 1.0]). Pass as `:bg` on any container."
+  (%make-linear-gradient-spec
+   :angle (coerce angle 'single-float)
+   :from (coerce-color from)
+   :from-pct (%clamp01 from-pct)
+   :to (coerce-color to)
+   :to-pct (%clamp01 to-pct)))
