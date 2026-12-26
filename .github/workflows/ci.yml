@@ -35,8 +35,18 @@ jobs:
             cl-bordeaux-threads \
             cl-fiveam
 
-      - name: Validate shell scripts
-        run: sh -n script/fetch-prebuilt.sh
+      - name: Validate shell scripts and prebuilt target matrix
+        run: |
+          sh -n script/fetch-prebuilt.sh
+          # Verify default tag resolution & supported target pairs
+          CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-linux-x86_64.so'
+          CL_GPUI_UNAME_S=Darwin CL_GPUI_UNAME_M=arm64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-macos-arm64.dylib'
+          CL_GPUI_UNAME_S=Darwin CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-macos-x86_64.dylib'
+          CL_GPUI_UNAME_S=MINGW64_NT-10.0 CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-windows-x86_64.dll'
+          CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'VERSION=v0.1.0'
+          # Verify unsupported target pairs fail before downloading
+          ! CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=aarch64 ./script/fetch-prebuilt.sh --dry-run
+          ! CL_GPUI_UNAME_S=MINGW64_NT-10.0 CL_GPUI_UNAME_M=arm64 ./script/fetch-prebuilt.sh --dry-run
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
