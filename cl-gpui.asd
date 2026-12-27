@@ -2,7 +2,7 @@
   :description "Idiomatic Common Lisp bindings for GPUI (Zed's GPU-accelerated UI framework)."
   :author "Liam Eckert"
   :license "Apache-2.0"
-  :version "0.1.0"
+  :version "0.2.0"
   :homepage "https://github.com/eckertliam/cl-gpui"
   :source-control (:git "https://github.com/eckertliam/cl-gpui.git")
   :encoding :utf-8
@@ -33,7 +33,7 @@
   :description "Example applications for cl-gpui."
   :author "Liam Eckert"
   :license "Apache-2.0"
-  :version "0.1.0"
+  :version "0.2.0"
   :encoding :utf-8
   :depends-on ("cl-gpui")
   :pathname "examples"
@@ -47,7 +47,7 @@
   :description "Unit and headless integration test suite for cl-gpui."
   :author "Liam Eckert"
   :license "Apache-2.0"
-  :version "0.1.0"
+  :version "0.2.0"
   :encoding :utf-8
   :depends-on ("cl-gpui"
                "fiveam")

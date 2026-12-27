@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "gpui",

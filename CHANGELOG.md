@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 (note: during `0.x`, minor versions may track breaking upstream `gpui` updates and
 bump `GPUI_FFI_ABI_VERSION`).
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **Reusable single-line `text-input` CLOS view (`src/text-input.lisp`):**
+  - Focus/blur ring, click/drag/double-click/triple-click selection, keyboard & word navigation, clipboard shortcuts (`Cmd`/`Ctrl` + `A`/`C`/`X`/`V`), UTF-16 offset helpers, horizontal scrolling, and bidirectional OS IME composition.
+  - Integrated `ui:text-input` into `examples/todo.lisp` for interactive task entry.
+- **Signal Studio particle showcase (`examples/particle-demo.lisp`):** animated GPU canvas + reactive controls + text input demo, with preview media in `README.md`.
+- **Headless IME testing helper:** `dispatch-text-mark` for synthesizing `replace_and_mark_text_in_range` events with optional UTF-16 replacement and selection ranges.
+
+### Changed
+- **C-ABI bumped to v4 (`GPUI_FFI_ABI_VERSION = 4`):** forwards IME marked selection ranges (`event-selected-range-start` / `event-selected-range-end`) through `GpuiEvent` and allows `marked-text-range` to explicitly report no active marked range without falling back to stale native state.
+- **Prebuilt-first Make targets & release downloader (`script/ensure-lib.sh`, `script/fetch-prebuilt.sh`):**
+  - `run-*`, `test-lisp`, and `test-ecl` now reuse an installed prebuilt `lib/` binary without requiring Cargo (retaining `BUILD_RUST=1` for explicit source builds).
+  - `script/fetch-prebuilt.sh` defaults to `v<version>` from `cl-gpui.asd`, validates supported OS/arch pairs before downloading, and supports `--dry-run`.
+  - Normalized directory overrides in `CL_GPUI_LIB_PATH` (with or without trailing slash).
+
+### Fixed
+- Fixed nested `with-batched-updates` dropping inner view invalidations while preserving multiple return values and nonlocal-exit flushing.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

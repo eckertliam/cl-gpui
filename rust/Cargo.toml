@@ -1,6 +1,6 @@
 [package]
 name = "gpui-ffi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "C-ABI bridge to GPUI for Common Lisp (cl-gpui)"
 license = "Apache-2.0"
