@@ -57,7 +57,7 @@ resolve_default_version() {
     echo "Error: cannot determine default release tag (missing ${asd_file}); pass a tag explicitly." >&2
     exit 1
   fi
-  asd_ver=$(sed -n 's/^[[:space:]]*:version[[:space:]]*"\([^"]*\)".*/\1/p' "$asd_file" | head -n 1)
+  asd_ver=$(sed -n 's/.*:version[[:space:]]*"\([^"]*\)".*/\1/p' "$asd_file" | head -n 1)
   if [ -z "$asd_ver" ]; then
     echo "Error: could not parse :version from ${asd_file}; pass a release tag explicitly." >&2
     exit 1
