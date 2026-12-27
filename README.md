@@ -12,10 +12,14 @@ Idiomatic Common Lisp bindings for **[GPUI](https://gpui.rs/)** — Zed's GPU-ac
 
 [Full-resolution recording](docs/images/signal-studio.mp4) · [Source](examples/particle-demo.lisp)
 
-Signal Studio combines an animated GPU canvas with reactive views, controls, and text input. Launch a short signal to form particle words. The built-in glyphs cover A–Z, 0–9, spaces, `-`, `!`, `?`, and `.`; other characters render as `?`. After `make build-rust` (see [Installation & Building](#installation--building)), run it from the repository root on macOS:
+Signal Studio combines an animated GPU canvas with reactive views, controls, and text input. Launch a short signal to form particle words. The built-in glyphs cover A–Z, 0–9, spaces, `-`, `!`, `?`, and `.`; other characters render as `?`.
 
-```sh
-CL_GPUI_LIB_PATH="$PWD/rust/target/debug/libgpui_ffi.dylib" sbcl --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-gpui.asd"))' --eval '(asdf:load-system "cl-gpui")' --load examples/particle-demo.lisp --eval '(cl-gpui/examples/particle-demo:main)'
+With ASDF loaded, `cl-gpui` available to it, and the native library installed or built (see [Installation & Building](#installation--building)), evaluate these forms in a Lisp REPL on the main thread:
+
+```lisp
+(asdf:load-system :cl-gpui)
+(load (asdf:system-relative-pathname :cl-gpui "examples/particle-demo.lisp"))
+(cl-gpui/examples/particle-demo:main)
 ```
 
 
