@@ -14,11 +14,10 @@ Idiomatic Common Lisp bindings for **[GPUI](https://gpui.rs/)** — Zed's GPU-ac
 
 Signal Studio combines an animated GPU canvas with reactive views, controls, and text input. Launch a short signal to form particle words. The built-in glyphs cover A–Z, 0–9, spaces, `-`, `!`, `?`, and `.`; other characters render as `?`.
 
-With ASDF loaded, `cl-gpui` available to it, and the native library installed or built (see [Installation & Building](#installation--building)), evaluate these forms in a Lisp REPL on the main thread:
+With ASDF loaded, `cl-gpui` available to it, and the native library installed or built (see [Installation & Building](#installation--building)), run `make run-signal-studio` or evaluate these forms in a Lisp REPL on the main thread:
 
 ```lisp
-(asdf:load-system :cl-gpui)
-(load (asdf:system-relative-pathname :cl-gpui "examples/particle-demo.lisp"))
+(asdf:load-system "cl-gpui/examples")
 (cl-gpui/examples/particle-demo:main)
 ```
 
@@ -268,8 +267,28 @@ make run-counter
 make run-todo
 make run-showcase
 make run-desktop-demo
+make run-signal-studio
 make BUILD_RUST=1 run-hello
 ```
+
+### Using `cl-gpui` in Your Own Project
+
+Because `cl-gpui` is not in Quicklisp yet and requires the `libgpui_ffi` shared library at runtime:
+
+1. **Make the repository visible to ASDF** (clone into `~/quicklisp/local-projects/cl-gpui` or `~/common-lisp/cl-gpui`, add `(:directory "/path/to/cl-gpui/")` to `~/.config/common-lisp/source-registry.conf.d/`, or add `github cl-gpui eckertliam/cl-gpui` to a `qlfile` for Qlot).
+2. **Install or build the native library once** inside that checkout:
+   ```sh
+   ./script/fetch-prebuilt.sh        # no Rust required (downloads matching release tag into lib/)
+   # or: make build-rust-release
+   ```
+   Alternatively, set `CL_GPUI_LIB_PATH` (or call `(cl-gpui:load-gpui-library #P"/path/to/libgpui_ffi.dylib")`) to point at a bundled copy.
+3. **Depend on `cl-gpui` in your `.asd` system** (built-in package nickname `#:gpui`, or alias it locally as `#:ui`):
+   ```lisp
+   (asdf:defsystem "my-app"
+     :depends-on ("cl-gpui")
+     :components ((:file "main")))
+   ```
+   Then `(ql:quickload "my-app")` or `(asdf:load-system "my-app")` pulls in `cffi`, `alexandria`, `bordeaux-threads`, and `cl-gpui`. On macOS, ensure `(ui:run ...)` runs on OS thread 0 (via `trivial-main-thread:call-in-main-thread` when launching from a REPL).
 
 ### Common Lisp Dependencies
 

@@ -135,8 +135,8 @@
       (ui:hstack (:w :full :gap 8 :items :center)
         (ui:mount (todo-input app) :flex-1 t)
         (ui:button (:id "add-todo-btn"
+                    :h 36
                     :px 14
-                    :py 8
                     :text-size :sm
                     :on-click (lambda (ev)
                                 (declare (ignore ev))

@@ -721,7 +721,7 @@ so GPUI forwards them through EntityInputHandler (IME / Unicode input)."
          (pad-x (%float (text-input-padding-x input)))
          (h (if (> (%text-input-bounds-h input) 0.0f0)
                 (%text-input-bounds-h input)
-                (%float (text-input-height input))))
+                (max 1.0f0 (- (%float (text-input-height input)) 2.0f0))))
          (vw (%text-input-viewport-width input))
          (sx (%text-input-scroll-x input))
          (lh (%text-input-line-height input))
@@ -736,15 +736,17 @@ so GPUI forwards them through EntityInputHandler (IME / Unicode input)."
          (text-cmd
            (cond
              ((plusp (length str))
-              (draw-text (- sx) text-y str
+              (draw-text (- sx) 0.0f0 str
                          :font-family fam
                          :font-size fs
+                         :line-height h
                          :color (text-input-color input)
                          :runs (%text-input-build-runs input)))
              ((and placeholder (plusp (length placeholder)))
-              (draw-text 0.0f0 text-y placeholder
+              (draw-text 0.0f0 0.0f0 placeholder
                          :font-family fam
                          :font-size fs
+                         :line-height h
                          :color (text-input-placeholder-color input)))))
          (caret-cmd
            (when focused
@@ -775,15 +777,19 @@ so GPUI forwards them through EntityInputHandler (IME / Unicode input)."
                                       (let ((bx (event-bounds-x ev))
                                             (by (event-bounds-y ev))
                                             (bw (event-bounds-width ev))
-                                            (bh (event-bounds-height ev)))
+                                            (bh (event-bounds-height ev))
+                                            (old-bw (%text-input-bounds-w input))
+                                            (old-bh (%text-input-bounds-h input)))
                                         (unless (and (= bx (%text-input-bounds-x input))
                                                      (= by (%text-input-bounds-y input))
-                                                     (= bw (%text-input-bounds-w input))
-                                                     (= bh (%text-input-bounds-h input)))
+                                                     (= bw old-bw)
+                                                     (= bh old-bh))
                                           (setf (%text-input-bounds-x input) bx
                                                 (%text-input-bounds-y input) by
                                                 (%text-input-bounds-w input) bw
                                                 (%text-input-bounds-h input) bh)
                                           (%sync-text-input-scroll input)
-                                          (%sync-text-input-ime-bounds input)))))
+                                          (%sync-text-input-ime-bounds input)
+                                          (when (or (/= bw old-bw) (/= bh old-bh))
+                                            (notify input))))))
                    canvas-cmds))))

@@ -905,3 +905,63 @@
     (is (stringp probe-after-commit))
     (is (search "marked=None" probe-after-commit))
     (is (null ui:*last-callback-error*))))
+
+(ui:defview flex-row-input-host-view ()
+  ((input :initarg :input :accessor fri-input :reactive nil)
+   (btn-y :initform nil :accessor fri-btn-y :reactive nil)
+   (btn-h :initform nil :accessor fri-btn-h :reactive nil)))
+
+(defmethod ui:render ((view flex-row-input-host-view))
+  (ui:vstack (:size :full :bg :slate-950 :p 20 :gap 12)
+    (ui:hstack (:w :full :gap 8 :items :center)
+      (ui:mount (fri-input view) :flex-1 t)
+      (ui:button (:id "row-submit-btn"
+                  :h 36
+                  :px 14
+                  :on-bounds (lambda (ev)
+                               (setf (fri-btn-y view) (ui:event-bounds-y ev)
+                                     (fri-btn-h view) (ui:event-bounds-height ev))))
+        "Add"))))
+
+(test headless-text-input-auto-height-mount-layout
+  (let* ((input (ui:make-text-input :id "flex-row-input" :height 36 :placeholder "Type..."))
+         (host (make-instance 'flex-row-input-host-view :input input))
+         (input-y nil)
+         (input-w nil)
+         (input-h nil)
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window host :title "Flex Row Text Input" :width 480 :height 200)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until
+                                (lambda ()
+                                  (and (fri-btn-y host)
+                                       (> (cl-gpui::%text-input-bounds-w input) 0.0f0)
+                                       (> (cl-gpui::%text-input-bounds-h input) 0.0f0)))
+                                :timeout 4.0)
+                           (setf input-y (cl-gpui::%text-input-bounds-y input)
+                                 input-w (cl-gpui::%text-input-bounds-w input)
+                                 input-h (cl-gpui::%text-input-bounds-h input)))
+                      (ui:quit)))
+                  :name "flex-row-input-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    ;; Canvas sits inside 1px top/bottom border of a 36px input -> ~34px height,
+    ;; vertically centered with the 36px sibling button (diff ~0px, never shifted ~18px).
+    (is (numberp input-w))
+    (is (> input-w 200.0f0))
+    (is (numberp input-h))
+    (is (>= input-h 32.0f0))
+    (is (<= input-h 36.0f0))
+    (is (numberp (fri-btn-y host)))
+    (is (numberp (fri-btn-h host)))
+    (let ((input-cy (+ input-y (/ input-h 2.0f0)))
+          (btn-cy (+ (fri-btn-y host) (/ (fri-btn-h host) 2.0f0))))
+      (is (<= (abs (- input-cy btn-cy)) 1.0f0)))
+    (is (<= input-y 24.0f0))
+    (is (null ui:*last-callback-error*))))

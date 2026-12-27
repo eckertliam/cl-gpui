@@ -305,9 +305,19 @@ impl GpuiNode {
                     register_view_entity(child_view_id, ent.downgrade());
                     ent
                 };
-                let el = if cv.cached {
+                let can_cache = cv.cached
+                    && ((cv.style.width.is_some() && cv.style.height.is_some())
+                        || (cv.style.height.is_some()
+                            && (cv.style.flex_1 || cv.style.flex_grow.is_some()))
+                        || (cv.style.width.is_some()
+                            && (cv.style.flex_1 || cv.style.flex_grow.is_some())));
+                let el = if can_cache {
                     let refinement = apply_style(StyleRefinement::default(), &cv.style);
                     entity.clone().cached(refinement).into_any_element()
+                } else if cv.cached {
+                    apply_style(div(), &cv.style)
+                        .child(entity.clone())
+                        .into_any_element()
                 } else {
                     entity.clone().into_any_element()
                 };

@@ -457,6 +457,10 @@ impl Render for LispView {
         // SAFETY: `raw_node` was heap-allocated via `Box::into_raw` by `gpui_node_*`
         // and ownership was transferred to Rust by `render_cb`.
         let node = unsafe { Box::from_raw(raw_node) };
+        let fill_height = !matches!(
+            &*node,
+            GpuiNode::Div(d) if matches!(d.style.height, Some(h) if h.tag == 1 || h.tag == 2)
+        );
         let mut next_children = HashMap::new();
         let mut next_lists = HashSet::new();
         let focus_handle = self.focus_handle.clone();
@@ -495,12 +499,14 @@ impl Render for LispView {
                     };
                     window.handle_input(&fh, ElementInputHandler::new(target, entity), cx);
                 },
-            );
-            div()
-                .size_full()
-                .child(rendered)
-                .child(ime_hook)
-                .into_any_element()
+            )
+            .absolute()
+            .inset_0();
+            let mut wrapper = div().relative().w_full();
+            if fill_height {
+                wrapper = wrapper.h_full();
+            }
+            wrapper.child(rendered).child(ime_hook).into_any_element()
         } else {
             rendered
         }
