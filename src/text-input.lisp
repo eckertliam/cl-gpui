@@ -198,25 +198,37 @@ selection, or NIL otherwise."
   (setf (text-input-value input) "")
   input)
 
-(defun %replace-char-range (input start end replacement &key mark-p (fire-change-p t))
-  "Splice sanitized single-line REPLACEMENT into [START, END) of INPUT's value."
+(defun %replace-char-range (input start end replacement
+                            &key mark-p selected-range (fire-change-p t))
+  "Splice sanitized single-line REPLACEMENT into [START, END) of INPUT's value.
+When SELECTED-RANGE is a cons (SEL-START . SEL-END) of character offsets relative
+to REPLACEMENT, position the selection/caret accordingly; otherwise place the
+caret at the end of REPLACEMENT with no selection."
   (let* ((old (%text-input-value input))
          (len (length old))
          (s (max 0 (min start len)))
          (e (max s (min end len)))
          (clean (%sanitize-single-line (or replacement "")))
+         (clean-len (length clean))
          (new-val (concatenate 'string
                                (subseq old 0 s)
                                clean
                                (subseq old e)))
-         (new-cursor (+ s (length clean)))
+         (end-pos (+ s clean-len))
+         (sel-start (if selected-range
+                        (+ s (max 0 (min (car selected-range) clean-len)))
+                        end-pos))
+         (sel-end (if selected-range
+                      (+ s (max (max 0 (min (car selected-range) clean-len))
+                                (min (cdr selected-range) clean-len)))
+                      end-pos))
          (changed-p (not (string= old new-val))))
     (setf (%text-input-value input) new-val
-          (%text-input-cursor input) new-cursor
-          (%text-input-selection-anchor input) nil
+          (%text-input-cursor input) sel-end
+          (%text-input-selection-anchor input) (if (< sel-start sel-end) sel-start nil)
           (%text-input-marked-range input)
-          (if (and mark-p (plusp (length clean)))
-              (cons s new-cursor)
+          (if (and mark-p (plusp clean-len))
+              (cons s end-pos)
               nil))
     (%sync-text-input-scroll input)
     (%sync-text-input-ime-bounds input)
@@ -557,15 +569,30 @@ so GPUI forwards them through EntityInputHandler (IME / Unicode input)."
   (multiple-value-bind (s e) (%ime-target-char-range input range-start range-end)
     (%replace-char-range input s e (or text "") :mark-p nil :fire-change-p t)))
 
-(defmethod on-text-mark ((input text-input) text &key range-start range-end)
+(defmethod on-text-mark ((input text-input) text
+                         &key range-start range-end
+                              selected-range-start selected-range-end)
   (let ((str (or text "")))
-    (if (and (zerop (length str)) (null range-start) (null range-end))
+    (if (and (zerop (length str))
+             (null range-start) (null range-end)
+             (null selected-range-start) (null selected-range-end))
         ;; unmark_text: commit marked span in-place by clearing marked-range
         (when (%text-input-marked-range input)
           (setf (%text-input-marked-range input) nil)
           (notify input))
         (multiple-value-bind (s e) (%ime-target-char-range input range-start range-end)
-          (%replace-char-range input s e str :mark-p t :fire-change-p t)))))
+          (let* ((clean (%sanitize-single-line str))
+                 (sel-pair
+                   (when (and (integerp selected-range-start)
+                              (integerp selected-range-end)
+                              (>= selected-range-start 0)
+                              (>= selected-range-end selected-range-start))
+                     (cons (%utf16-index-to-char-index clean selected-range-start)
+                           (%utf16-index-to-char-index clean selected-range-end)))))
+            (%replace-char-range input s e clean
+                                 :mark-p t
+                                 :selected-range sel-pair
+                                 :fire-change-p t))))))
 
 (defmethod selected-text-range ((input text-input))
   (let* ((str (%text-input-value input))
@@ -580,10 +607,14 @@ so GPUI forwards them through EntityInputHandler (IME / Unicode input)."
 
 (defmethod marked-text-range ((input text-input))
   (let ((mr (%text-input-marked-range input)))
-    (when mr
-      (let ((str (%text-input-value input)))
-        (values (%char-index-to-utf16-index str (car mr))
-                (%char-index-to-utf16-index str (cdr mr)))))))
+    (if mr
+        (let ((str (%text-input-value input)))
+          (values (%char-index-to-utf16-index str (car mr))
+                  (%char-index-to-utf16-index str (cdr mr))
+                  t))
+        ;; Explicitly report "no marked range" so Rust does not fall back
+        ;; to stale native marked_text after Lisp-side cancel/commit/clear.
+        (values nil nil t))))
 
 (defmethod text-for-range ((input text-input) start end)
   (let* ((str (%text-input-value input))

@@ -820,3 +820,88 @@
         (is (string= "Ship text-input PR"
                      (funcall (find-symbol "TODO-ITEM-TITLE" todo-pkg) (first items))))
         (is (string= "" (ui:text-input-value inp)))))))
+
+(test headless-text-input-ime-cancel-and-marked-selection
+  (let* ((emoji (string (code-char #x1F600)))
+         (prefix (concatenate 'string "a" emoji))
+         (marked-str (concatenate 'string emoji "かな"))
+         (input (ui:make-text-input :id "headless-ime-input" :value prefix))
+         (host (make-instance 'text-input-host-view :input input))
+         (probe-while-marked nil)
+         (probe-after-cancel nil)
+         (probe-after-commit nil)
+         (selected-while-marked nil)
+         (marked-while-marked nil)
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (let ((win (ui:open-window host :title "Text Input IME Bridge" :width 420 :height 180)))
+             (setf driver-thread
+                   (bt:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (when (wait-until (lambda ()
+                                               (and (tih-rendered-p host)
+                                                    (ui:view-mounted-p input)))
+                                             :timeout 4.0)
+                             (ui:focus-view win input)
+                             (sleep 0.05)
+                             ;; 1. Mark "😀かな" with UTF-16 selection 2..4 ("かな") after "a😀" (3 UTF-16 units)
+                             (ui:dispatch-text-mark win input marked-str
+                                                    :selected-range-start 2
+                                                    :selected-range-end 4)
+                             (wait-until (lambda () (not (null (ui:text-input-marked-range input))))
+                                         :timeout 4.0)
+                             (setf selected-while-marked (ui:text-input-selected-text input)
+                                   marked-while-marked (ui:text-input-marked-text input)
+                                   probe-while-marked
+                                   (cl-gpui::%read-owned-c-string
+                                    (cl-gpui.ffi:%gpui-window-probe-ime-queries
+                                     (ui:window-id win)
+                                     (ui:view-id input))))
+                             ;; 2. Cancel composition via Escape (Lisp-side clear without Rust unmark_text);
+                             ;; Rust marked_text_range must report None rather than falling back to stale self.marked_text!
+                             (ui:dispatch-key win "escape")
+                             (wait-until (lambda () (null (ui:text-input-marked-range input)))
+                                         :timeout 4.0)
+                             (setf probe-after-cancel
+                                   (cl-gpui::%read-owned-c-string
+                                    (cl-gpui.ffi:%gpui-window-probe-ime-queries
+                                     (ui:window-id win)
+                                     (ui:view-id input))))
+                             ;; 3. Mark again with non-empty selection and commit via replace_text_in_range;
+                             ;; commit must replace the entire marked range (not just the selected clause).
+                             (ui:dispatch-text-mark win input marked-str
+                                                    :selected-range-start 2
+                                                    :selected-range-end 4)
+                             (wait-until (lambda () (not (null (ui:text-input-marked-range input))))
+                                         :timeout 4.0)
+                             (ui:dispatch-text-input win input "日本")
+                             (wait-until (lambda ()
+                                           (string= (concatenate 'string prefix "日本")
+                                                    (ui:text-input-value input)))
+                                         :timeout 4.0)
+                             (setf probe-after-commit
+                                   (cl-gpui::%read-owned-c-string
+                                    (cl-gpui.ffi:%gpui-window-probe-ime-queries
+                                     (ui:window-id win)
+                                     (ui:view-id input)))))
+                        (ui:quit)))
+                    :name "text-input-ime-bridge-driver")))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    ;; While marked: prefix "a😀" = 3 UTF-16 units; "😀かな" = 4 UTF-16 units -> marked 3..7, sel 5..7 ("かな")
+    (is (string= "かな" selected-while-marked))
+    (is (string= marked-str marked-while-marked))
+    (is (stringp probe-while-marked))
+    (is (search "marked=Some((3, 7))" probe-while-marked))
+    (is (search "sel=Some((5, 7, false))" probe-while-marked))
+    ;; After Escape cancel: Rust bridge must observe marked=None (no stale fallback!)
+    (is (stringp probe-after-cancel))
+    (is (search "marked=None" probe-after-cancel))
+    ;; After commit: full marked span replaced by "日本", marked=None
+    (is (string= (concatenate 'string prefix "日本") (ui:text-input-value input)))
+    (is (stringp probe-after-commit))
+    (is (search "marked=None" probe-after-commit))
+    (is (null ui:*last-callback-error*))))

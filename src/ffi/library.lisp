@@ -1,6 +1,6 @@
 (in-package #:cl-gpui.ffi)
 
-(defconstant +expected-abi-version+ 3
+(defconstant +expected-abi-version+ 4
   "C-ABI version expected from libgpui_ffi.")
 
 (defvar *library-loaded-p* nil

@@ -110,6 +110,7 @@
    #:%gpui-window-dispatch-key
    #:%gpui-window-dispatch-key-up
    #:%gpui-window-dispatch-text-input
+   #:%gpui-window-dispatch-text-mark
    #:%gpui-window-probe-ime-queries
    ;; Element constructors
    #:%gpui-node-div
@@ -331,6 +332,8 @@
    #:event-bounds-height
    #:event-range-start
    #:event-range-end
+   #:event-selected-range-start
+   #:event-selected-range-end
    #:event-appearance
    #:event-key
    #:event-key-char
@@ -425,6 +428,7 @@
    #:dispatch-key
    #:dispatch-key-up
    #:dispatch-text-input
+   #:dispatch-text-mark
 
    ;; Reusable Components
    #:text-input

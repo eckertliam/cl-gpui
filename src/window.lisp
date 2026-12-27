@@ -275,3 +275,20 @@ STRATEGY is one of :TOP, :CENTER, :BOTTOM, or :NEAREST."
                       (princ-to-string text))
                      'dispatch-text-input)
   t)
+
+(defun dispatch-text-mark (window-or-id view text &key range-start range-end
+                                                    selected-range-start selected-range-end)
+  "Synthesize an IME marked/composing text event (`replace_and_mark_text_in_range`)
+for VIEW in WINDOW-OR-ID, with optional UTF-16 replacement and selection ranges."
+  (unless (running-p)
+    (error 'gpui-not-running-error))
+  (%check-ffi-status (cl-gpui.ffi:%gpui-window-dispatch-text-mark
+                      (%window-id-designator window-or-id)
+                      (%view-id view)
+                      (princ-to-string text)
+                      (if (integerp range-start) range-start -1)
+                      (if (integerp range-end) range-end -1)
+                      (if (integerp selected-range-start) selected-range-start -1)
+                      (if (integerp selected-range-end) selected-range-end -1))
+                     'dispatch-text-mark)
+  t)

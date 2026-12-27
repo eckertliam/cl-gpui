@@ -218,11 +218,16 @@
                          cl-gpui.ffi::end end
                          cl-gpui.ffi::reversed (if reversed 1 0)))))
               (#.cl-gpui.ffi:+ime-query-marked-range+
-               (multiple-value-bind (start end) (marked-text-range view)
-                 (when (and (integerp start) (integerp end))
-                   (setf cl-gpui.ffi::has-value 1
-                         cl-gpui.ffi::start start
-                         cl-gpui.ffi::end end))))
+               (multiple-value-bind (start end handled-p) (marked-text-range view)
+                 (cond
+                   ((and (integerp start) (integerp end))
+                    (setf cl-gpui.ffi::has-value 1
+                          cl-gpui.ffi::start start
+                          cl-gpui.ffi::end end))
+                   ((or handled-p (eq start :none))
+                    (setf cl-gpui.ffi::has-value 1
+                          cl-gpui.ffi::start -1
+                          cl-gpui.ffi::end -1)))))
               (#.cl-gpui.ffi:+ime-query-text-for-range+
                (multiple-value-bind (txt adj-start adj-end)
                    (text-for-range view arg-start arg-end)

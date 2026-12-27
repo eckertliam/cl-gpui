@@ -231,7 +231,7 @@ All character indices are Common Lisp character offsets (translated automaticall
 - Pointer: `event-x`, `event-y`, `event-button`, `event-click-count`, `event-hovered-p`
 - Scroll: `event-delta-x`, `event-delta-y`, `event-scroll-is-lines-p`, `event-scroll-phase`
 - Keyboard: `event-key`, `event-key-char`, `event-modifiers`, `event-is-held-p`, `event-prefer-character-input-p`, plus predicates `shift-p`, `control-p`, `alt-p`, `platform-p`, `function-p`
-- Bounds & IME: `event-bounds-x`, `event-bounds-y`, `event-bounds-width`, `event-bounds-height`, `event-range-start`, `event-range-end`, `event-text`
+- Bounds & IME: `event-bounds-x`, `event-bounds-y`, `event-bounds-width`, `event-bounds-height`, `event-range-start`, `event-range-end`, `event-selected-range-start`, `event-selected-range-end`, `event-text`
 - Appearance & Drag/Drop: `event-appearance`, `event-paths` (dropped OS file paths on `:file-drop`), `event-drag-value` (dropped Lisp object on `:drop`)
 - Propagation control (call inside any event handler, or return `:stop` / `:prevent-default`): `(stop-propagation)`, `(prevent-default)`.
 
@@ -246,6 +246,7 @@ For automated integration tests inside `(run-headless ...)`:
 - `(dispatch-key window-or-id key &key modifiers)`
 - `(dispatch-key-up window-or-id key &key modifiers)`
 - `(dispatch-text-input window-or-id view text)`
+- `(dispatch-text-mark window-or-id view text &key range-start range-end selected-range-start selected-range-end)`
 
 ---
 

@@ -42,6 +42,8 @@
   (bounds-height 0.0f0 :type single-float)
   (range-start nil :type (or null integer))
   (range-end nil :type (or null integer))
+  (selected-range-start nil :type (or null integer))
+  (selected-range-end nil :type (or null integer))
   (appearance :light :type keyword)
   (key nil :type (or null string))
   (key-char nil :type (or null string))
@@ -177,6 +179,8 @@
                              cl-gpui.ffi::bounds-h
                              cl-gpui.ffi::range-start
                              cl-gpui.ffi::range-end
+                             cl-gpui.ffi::selected-range-start
+                             cl-gpui.ffi::selected-range-end
                              cl-gpui.ffi::appearance
                              cl-gpui.ffi::key
                              cl-gpui.ffi::key-char
@@ -205,6 +209,10 @@
        :bounds-height cl-gpui.ffi::bounds-h
        :range-start (unless (minusp cl-gpui.ffi::range-start) cl-gpui.ffi::range-start)
        :range-end (unless (minusp cl-gpui.ffi::range-end) cl-gpui.ffi::range-end)
+       :selected-range-start (unless (minusp cl-gpui.ffi::selected-range-start)
+                               cl-gpui.ffi::selected-range-start)
+       :selected-range-end (unless (minusp cl-gpui.ffi::selected-range-end)
+                             cl-gpui.ffi::selected-range-end)
        :appearance (%decode-appearance cl-gpui.ffi::appearance)
        :key (unless (cffi:null-pointer-p cl-gpui.ffi::key)
               (cffi:foreign-string-to-lisp cl-gpui.ffi::key :encoding :utf-8))

@@ -369,12 +369,23 @@
       ;; Commit IME text ("日本") replaces marked range rather than appending
       (ui:on-text-input input "日本")
       (is (null (ui:text-input-marked-range input)))
+      (multiple-value-bind (ms me handled-p) (ui:marked-text-range input)
+        (is (null ms))
+        (is (null me))
+        (is-true handled-p))
       (is (string= (concatenate 'string "a" emoji "日本") (ui:text-input-value input)))
-      ;; Escape cancels active composition
-      (ui:on-text-mark input "かな")
-      (is (string= "かな" (ui:text-input-marked-text input)))
+      ;; IME mark with non-empty UTF-16 selection relative to marked text containing an astral char
+      (ui:on-text-mark input (concatenate 'string emoji "かな")
+                       :selected-range-start 2
+                       :selected-range-end 4)
+      (is (string= "かな" (ui:text-input-selected-text input)))
+      ;; Escape cancels active composition and explicitly reports no marked range
       (is-true (%send-key input "escape"))
       (is (null (ui:text-input-marked-range input)))
+      (multiple-value-bind (ms me handled-p) (ui:marked-text-range input)
+        (is (null ms))
+        (is (null me))
+        (is-true handled-p))
       (is (string= (concatenate 'string "a" emoji "日本") (ui:text-input-value input))))
 
     ;; Enter submits current value

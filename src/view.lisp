@@ -85,11 +85,16 @@ as a child inside another view's element tree."))
   (declare (ignore text range-start range-end))
   nil)
 
-(defgeneric on-text-mark (view text &key range-start range-end)
-  (:documentation "Called when OS IME updates marked/composing TEXT in VIEW."))
+(defgeneric on-text-mark (view text &key range-start range-end
+                                      selected-range-start selected-range-end)
+  (:documentation "Called when OS IME updates marked/composing TEXT in VIEW.
+RANGE-START and RANGE-END (when non-NIL) are document UTF-16 code-unit offsets.
+SELECTED-RANGE-START and SELECTED-RANGE-END (when non-NIL) are UTF-16 offsets
+relative to the start of TEXT specifying the IME's requested selection/caret."))
 
-(defmethod on-text-mark ((view view) text &key range-start range-end)
-  (declare (ignore text range-start range-end))
+(defmethod on-text-mark ((view view) text &key range-start range-end
+                                            selected-range-start selected-range-end)
+  (declare (ignore text range-start range-end selected-range-start selected-range-end))
   nil)
 
 (defgeneric selected-text-range (view)
@@ -101,7 +106,8 @@ selection, or NIL to use GPUI's default 0..0 selection."))
 
 (defgeneric marked-text-range (view)
   (:documentation "Return (values start end) in UTF-16 code units for VIEW's currently marked
-IME composition range, or NIL to use cl-gpui's tracked marked text."))
+IME composition range, (values nil nil t) (or :NONE) to explicitly report that
+no marked text is active, or NIL to use cl-gpui's native fallback."))
 
 (defmethod marked-text-range ((view view))
   nil)
@@ -289,7 +295,9 @@ ON-TEXT-INPUT and ON-TEXT-MARK."
                              (:text-mark
                               (on-text-mark view (or (event-text ev) "")
                                             :range-start (event-range-start ev)
-                                            :range-end (event-range-end ev)))))))
+                                            :range-end (event-range-end ev)
+                                            :selected-range-start (event-selected-range-start ev)
+                                            :selected-range-end (event-selected-range-end ev)))))))
                     0)))
     (%check-ffi-status (cl-gpui.ffi:%gpui-view-set-text-input view-id (not (null enabled)) cb-id)
                        'enable-text-input))

@@ -49,7 +49,7 @@ use crate::text::{StyledRunSpec, shape_plain_line};
 use crate::view::LispView;
 
 /// Monotonically incremented whenever the C ABI changes incompatibly.
-pub const GPUI_FFI_ABI_VERSION: u32 = 3;
+pub const GPUI_FFI_ABI_VERSION: u32 = 4;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -430,6 +430,13 @@ enum AppCommand {
         window_id: u64,
         view_id: u64,
         text: String,
+    },
+    DispatchTextMark {
+        window_id: u64,
+        view_id: u64,
+        text: String,
+        range: Option<std::ops::Range<usize>>,
+        selected_range: Option<std::ops::Range<usize>>,
     },
     ProbeImeQueries {
         window_id: u64,
@@ -1318,6 +1325,32 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |view, cx| {
                             view.trigger_text_input(&text, window, cx);
+                        });
+                    }
+                });
+            }
+            false
+        }
+        AppCommand::DispatchTextMark {
+            window_id,
+            view_id,
+            text,
+            range,
+            selected_range,
+        } => {
+            let handle = lookup_window_handle(window_id);
+            let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
+            if let (Some(handle), Some(weak)) = (handle, weak) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| {
+                            view.trigger_text_mark(
+                                &text,
+                                range.clone(),
+                                selected_range.clone(),
+                                window,
+                                cx,
+                            );
                         });
                     }
                 });
@@ -2572,6 +2605,38 @@ pub unsafe extern "C" fn gpui_window_dispatch_text_input(
             window_id,
             view_id,
             text,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_window_dispatch_text_mark(
+    window_id: u64,
+    view_id: u64,
+    text: *const c_char,
+    range_start: i64,
+    range_end: i64,
+    selected_start: i64,
+    selected_end: i64,
+) -> i32 {
+    ffi_guard(-1, || {
+        let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
+        let range = if range_start >= 0 && range_end >= range_start {
+            Some((range_start as usize)..(range_end as usize))
+        } else {
+            None
+        };
+        let selected_range = if selected_start >= 0 && selected_end >= selected_start {
+            Some((selected_start as usize)..(selected_end as usize))
+        } else {
+            None
+        };
+        send_command(AppCommand::DispatchTextMark {
+            window_id,
+            view_id,
+            text,
+            range,
+            selected_range,
         })
     })
 }
