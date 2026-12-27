@@ -309,14 +309,19 @@ ON-TEXT-INPUT and ON-TEXT-MARK."
 ;;; Reactivity & Batched Updates
 ;;; ---------------------------------------------------------------------------
 
+(defun %ffi-notify-view (view)
+  (when (running-p)
+    (cl-gpui.ffi:%gpui-view-notify (%view-id view))))
+
+(defvar *view-notifier* #'%ffi-notify-view)
+
 (defun notify (view)
   "Schedule a re-render for VIEW (and only VIEW's own GPUI entity subtree).
 Safe to call from GPUI event callbacks as well as background SLIME/SLY REPL threads."
   (when (and view (%view-mounted-p view) (%view-id view))
     (if *batching-updates-p*
         (pushnew view *batched-views* :test #'eq)
-        (when (running-p)
-          (cl-gpui.ffi:%gpui-view-notify (%view-id view)))))
+        (funcall *view-notifier* view)))
   view)
 
 (defun refresh-all ()
@@ -326,20 +331,25 @@ Ideal after redefining a RENDER method interactively from SLIME/SLY."
     (%check-ffi-status (cl-gpui.ffi:%gpui-refresh-all) 'refresh-all))
   t)
 
+(defun %call-with-batched-updates (thunk)
+  (if *batching-updates-p*
+      (funcall thunk)
+      (let ((*batching-updates-p* t)
+            (*batched-views* nil))
+        (unwind-protect
+             (funcall thunk)
+          (let ((dirty (nreverse *batched-views*)))
+            (setf *batched-views* nil
+                  *batching-updates-p* nil)
+            (dolist (v dirty)
+              (notify v)))))))
+
 (defmacro with-batched-updates (&body body)
   "Coalesce reactive slot mutations and NOTIFY calls inside BODY into a single redraw per view."
-  (let ((already-batching (gensym "ALREADY-BATCHING-")))
-    `(let* ((,already-batching *batching-updates-p*)
-            (*batching-updates-p* t)
-            (*batched-views* (if ,already-batching *batched-views* nil)))
-       (unwind-protect
-            (progn ,@body)
-         (unless ,already-batching
-           (let ((dirty *batched-views*))
-             (setf *batched-views* nil
-                   *batching-updates-p* nil)
-             (dolist (v dirty)
-               (notify v))))))))
+  (let ((thunk (gensym "BATCH-THUNK-")))
+    `(flet ((,thunk () ,@body))
+       (declare (dynamic-extent #',thunk))
+       (%call-with-batched-updates #',thunk))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; DEFVIEW Macro (CLOS + Reactive Auto-Notify Slots)

@@ -124,6 +124,66 @@
       (setf notify-count (length cl-gpui::*batched-views*))
       (is (= 1 notify-count)))))
 
+(test nested-with-batched-updates-and-nonlocal-exit
+  (let ((view-a (make-instance 'sample-reactive-view :count 1))
+        (view-b (make-instance 'sample-reactive-view :count 2))
+        (invalidated nil))
+    (setf (cl-gpui::%view-id view-a) 1001
+          (cl-gpui::%view-mounted-p view-a) t
+          (cl-gpui::%view-id view-b) 1002
+          (cl-gpui::%view-mounted-p view-b) t)
+    (let ((cl-gpui::*view-notifier* (lambda (v) (push v invalidated))))
+      ;; Nested batches: outer notifies A, inner notifies B (and A again).
+      ;; Neither may be invalidated until the outermost batch exits; both must
+      ;; then be invalidated exactly once.
+      (multiple-value-bind (r1 r2)
+          (ui:with-batched-updates
+            (incf (sample-count view-a))
+            (is (null invalidated))
+            (ui:with-batched-updates
+              (incf (sample-count view-b))
+              (ui:notify view-a)
+              (is (null invalidated)))
+            ;; Still inside outer batch after inner unwinds: no flushes yet!
+            (is (null invalidated))
+            (values :ok 42))
+        (is (eq :ok r1))
+        (is (= 42 r2)))
+      (is (= 2 (length invalidated)))
+      (is (= 1 (count view-a invalidated :test #'eq)))
+      (is (= 1 (count view-b invalidated :test #'eq)))
+      (is (null cl-gpui::*batching-updates-p*))
+      (is (null cl-gpui::*batched-views*))
+
+      ;; Nonlocal exit from inner batch caught inside outer batch preserves B
+      ;; and still defers flushing until outer batch exits.
+      (setf invalidated nil)
+      (ui:with-batched-updates
+        (ui:notify view-a)
+        (block inner-escape
+          (ui:with-batched-updates
+            (ui:notify view-b)
+            (return-from inner-escape :escaped)))
+        (is (null invalidated)))
+      (is (= 2 (length invalidated)))
+      (is (= 1 (count view-a invalidated :test #'eq)))
+      (is (= 1 (count view-b invalidated :test #'eq)))
+
+      ;; Nonlocal exit (signaled error) unwinding through nested and outer batches
+      ;; must still flush both views exactly once and reset batch state.
+      (setf invalidated nil)
+      (signals simple-error
+        (ui:with-batched-updates
+          (ui:notify view-a)
+          (ui:with-batched-updates
+            (ui:notify view-b)
+            (error "boom inside nested batch"))))
+      (is (= 2 (length invalidated)))
+      (is (= 1 (count view-a invalidated :test #'eq)))
+      (is (= 1 (count view-b invalidated :test #'eq)))
+      (is (null cl-gpui::*batching-updates-p*))
+      (is (null cl-gpui::*batched-views*)))))
+
 (test linear-gradient-and-menus
   (let ((grad (ui:linear-gradient 135 :indigo-600 :emerald-500 :from-pct 0.1 :to-pct 0.9)))
     (is (typep grad 'cl-gpui::linear-gradient-spec))

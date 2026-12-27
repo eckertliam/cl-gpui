@@ -690,3 +690,46 @@
       (is (eq :png clip-img-fmt))
       (is (equalp sample-png clip-img-bytes)))
     (is (null ui:*last-callback-error*))))
+
+;;; ---------------------------------------------------------------------------
+;;; 13. Nested WITH-BATCHED-UPDATES Across Two Mounted Views
+;;; ---------------------------------------------------------------------------
+
+(test headless-nested-batched-updates
+  (let* ((a (make-instance 'child-pane-view :label "A-init"))
+         (b (make-instance 'child-pane-view :label "B-init"))
+         (parent (make-instance 'split-parent-view :pane-a a :pane-b b))
+         (a-after nil)
+         (b-after nil)
+         (driver-thread nil))
+    (with-watchdog 8.0
+      (lambda ()
+        (ui:run-headless
+         (lambda ()
+           (ui:open-window parent :title "Nested Batched Updates" :width 400 :height 200)
+           (setf driver-thread
+                 (bt:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (when (wait-until (lambda ()
+                                             (and (plusp (cp-render-count a))
+                                                  (plusp (cp-render-count b))))
+                                           :timeout 4.0)
+                           (let ((a-before (cp-render-count a))
+                                 (b-before (cp-render-count b)))
+                             (ui:with-batched-updates
+                               (setf (cp-label a) "A-next")
+                               (ui:with-batched-updates
+                                 (setf (cp-label b) "B-next")))
+                             (wait-until (lambda ()
+                                           (and (> (cp-render-count a) a-before)
+                                                (> (cp-render-count b) b-before)))
+                                         :timeout 4.0)
+                             (setf a-after (- (cp-render-count a) a-before)
+                                   b-after (- (cp-render-count b) b-before))))
+                      (ui:quit)))
+                  :name "nested-batch-driver"))))))
+    (when driver-thread (bt:join-thread driver-thread))
+    (is (eql 1 a-after))
+    (is (eql 1 b-after))
+    (is (null ui:*last-callback-error*))))
