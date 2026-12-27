@@ -35,8 +35,28 @@ jobs:
             cl-bordeaux-threads \
             cl-fiveam
 
-      - name: Validate shell scripts
-        run: sh -n script/fetch-prebuilt.sh
+      - name: Validate shell scripts and prebuilt target matrix
+        run: |
+          sh -n script/fetch-prebuilt.sh
+          sh -n script/ensure-lib.sh
+          # Verify default tag resolution against current cl-gpui.asd & supported target pairs
+          EXPECTED_VER="v$(sed -n 's/.*:version[[:space:]]*"\([^"]*\)".*/\1/p' cl-gpui.asd | head -n 1)"
+          test -n "$EXPECTED_VER"
+          CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-linux-x86_64.so'
+          CL_GPUI_UNAME_S=Darwin CL_GPUI_UNAME_M=arm64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-macos-arm64.dylib'
+          CL_GPUI_UNAME_S=Darwin CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-macos-x86_64.dylib'
+          CL_GPUI_UNAME_S=MINGW64_NT-10.0 CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q 'ASSET=libgpui_ffi-windows-x86_64.dll'
+          CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=x86_64 ./script/fetch-prebuilt.sh --dry-run | grep -q "VERSION=${EXPECTED_VER}"
+          # Verify version parsing uses cl-gpui.asd rather than a hardcoded tag
+          TMP_FIXTURE=$(mktemp -d)
+          mkdir -p "$TMP_FIXTURE/script"
+          cp script/fetch-prebuilt.sh "$TMP_FIXTURE/script/"
+          printf '(asdf:defsystem "cl-gpui" :version "9.8.7")\n' > "$TMP_FIXTURE/cl-gpui.asd"
+          CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=x86_64 "$TMP_FIXTURE/script/fetch-prebuilt.sh" --dry-run | grep -q 'VERSION=v9.8.7'
+          rm -rf "$TMP_FIXTURE"
+          # Verify unsupported target pairs fail before downloading
+          ! CL_GPUI_UNAME_S=Linux CL_GPUI_UNAME_M=aarch64 ./script/fetch-prebuilt.sh --dry-run
+          ! CL_GPUI_UNAME_S=MINGW64_NT-10.0 CL_GPUI_UNAME_M=arm64 ./script/fetch-prebuilt.sh --dry-run
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

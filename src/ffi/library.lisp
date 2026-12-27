@@ -26,16 +26,24 @@ masked IEEE-754 flags; unmasking them on SBCL/CCL/ECL can cause spurious crashes
   #+(or win32 windows) "gpui_ffi.dll"
   #-(or darwin win32 windows) "libgpui_ffi.so")
 
+(defun %resolve-library-override (path-designator lib-name)
+  "Normalize PATH-DESIGNATOR (file path or directory path with/without trailing slash)
+into a candidate shared library pathname."
+  (let ((p (pathname path-designator)))
+    (cond
+      ((uiop:directory-pathname-p p)
+       (merge-pathnames lib-name p))
+      ((uiop:directory-exists-p p)
+       (merge-pathnames lib-name (uiop:ensure-directory-pathname p)))
+      (t p))))
+
 (defun %candidate-library-paths ()
   (let* ((lib-name (%platform-library-name))
          (env-path (uiop:getenv "CL_GPUI_LIB_PATH"))
          (sys-dir (ignore-errors (asdf:system-source-directory "cl-gpui")))
          (candidates nil))
     (when (and env-path (plusp (length env-path)))
-      (let ((p (pathname env-path)))
-        (if (uiop:directory-pathname-p p)
-            (push (merge-pathnames lib-name p) candidates)
-            (push p candidates))))
+      (push (%resolve-library-override env-path lib-name) candidates))
     (when sys-dir
       (push (merge-pathnames (format nil "lib/~A" lib-name) sys-dir) candidates)
       (push (merge-pathnames (format nil "rust/target/release/~A" lib-name) sys-dir) candidates)
@@ -44,9 +52,9 @@ masked IEEE-754 flags; unmasking them on SBCL/CCL/ECL can cause spurious crashes
     (nreverse candidates)))
 
 (defun find-gpui-library-path ()
-  "Return the first existing pathname for libgpui_ffi, or NIL."
+  "Return the first existing file pathname for libgpui_ffi, or NIL."
   (loop for candidate in (%candidate-library-paths)
-        when (and (pathname-directory candidate) (probe-file candidate))
+        when (and (pathname-directory candidate) (uiop:file-exists-p candidate))
           return (truename candidate)))
 
 (cffi:define-foreign-library libgpui-ffi
@@ -69,7 +77,9 @@ If PATH is provided, load directly from PATH; otherwise search CL_GPUI_LIB_PATH,
 `lib/` (prebuilt binaries), `rust/target/{release,debug}/`, and system library paths."
   (when (and *library-loaded-p* (null path))
     (return-from load-gpui-library t))
-  (let ((resolved (or path (find-gpui-library-path))))
+  (let ((resolved (if path
+                      (%resolve-library-override path (%platform-library-name))
+                      (find-gpui-library-path))))
     (handler-case
         (progn
           (if resolved

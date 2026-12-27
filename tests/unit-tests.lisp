@@ -240,3 +240,32 @@
   (let* ((val '(:card 42 "Alpha"))
          (pid (cl-gpui::%register-drag-payload val)))
     (is (equal val (cl-gpui::%lookup-drag-payload pid)))))
+
+(test library-path-directory-override-normalization
+  (let* ((lib-name (cl-gpui.ffi::%platform-library-name))
+         (tmp-dir (uiop:ensure-directory-pathname
+                   (merge-pathnames (format nil "cl-gpui-libpath-test-~D/" (get-universal-time))
+                                    (uiop:temporary-directory))))
+         (lib-file (merge-pathnames lib-name tmp-dir))
+         (dir-with-slash (uiop:native-namestring tmp-dir))
+         (dir-without-slash (string-right-trim '(#\/ #\\) dir-with-slash))
+         (file-str (uiop:native-namestring lib-file))
+         (orig-env (uiop:getenv "CL_GPUI_LIB_PATH")))
+    (ensure-directories-exist lib-file)
+    (unwind-protect
+         (progn
+           (with-open-file (out lib-file :direction :output :if-exists :supersede)
+             (write-line "placeholder" out))
+           (let ((expected (truename lib-file)))
+             ;; Directory with trailing slash
+             (setf (uiop:getenv "CL_GPUI_LIB_PATH") dir-with-slash)
+             (is (equal expected (cl-gpui.ffi:find-gpui-library-path)))
+             ;; Directory without trailing slash
+             (setf (uiop:getenv "CL_GPUI_LIB_PATH") dir-without-slash)
+             (is (equal expected (cl-gpui.ffi:find-gpui-library-path)))
+             ;; Explicit file path
+             (setf (uiop:getenv "CL_GPUI_LIB_PATH") file-str)
+             (is (equal expected (cl-gpui.ffi:find-gpui-library-path)))))
+      (setf (uiop:getenv "CL_GPUI_LIB_PATH") (or orig-env ""))
+      (ignore-errors (uiop:delete-file-if-exists lib-file))
+      (ignore-errors (uiop:delete-empty-directory tmp-dir)))))
