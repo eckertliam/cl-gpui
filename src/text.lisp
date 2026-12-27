@@ -29,6 +29,35 @@
           finally (return len))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Portable UTF-16 Character <-> Code Unit Offset Utilities (for OS IME)
+;;; ---------------------------------------------------------------------------
+
+(defun %char-utf16-length (ch)
+  (if (>= (char-code ch) #x10000) 2 1))
+
+(defun %string-utf16-length (string &optional (start 0) (end (length string)))
+  (let ((units 0)
+        (limit (min end (length string))))
+    (loop for i from (max 0 start) below limit
+          do (incf units (%char-utf16-length (char string i))))
+    units))
+
+(defun %char-index-to-utf16-index (string char-index)
+  "Convert Lisp CHAR-INDEX in STRING to UTF-16 code-unit offset."
+  (%string-utf16-length string 0 (max 0 (min char-index (length string)))))
+
+(defun %utf16-index-to-char-index (string utf16-index)
+  "Convert UTF-16 code-unit offset UTF16-INDEX into the nearest Lisp character index in STRING."
+  (let ((units 0)
+        (target (max 0 utf16-index))
+        (len (length string)))
+    (loop for i from 0 below len
+          do (when (>= units target)
+               (return i))
+             (incf units (%char-utf16-length (char string i)))
+          finally (return len))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Rich Multi-Span Styled Text
 ;;; ---------------------------------------------------------------------------
 

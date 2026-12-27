@@ -132,6 +132,17 @@ impl LispView {
     pub fn trigger_text_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_text_in_range(None, text, window, cx);
     }
+
+    pub fn trigger_text_mark(
+        &mut self,
+        text: &str,
+        range: Option<Range<usize>>,
+        selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_and_mark_text_in_range(range, text, selected_range, window, cx);
+    }
 }
 
 impl Focusable for LispView {
@@ -274,8 +285,11 @@ impl EntityInputHandler for LispView {
                     drop(std::ffi::CString::from_raw(res.text_utf8));
                 }
             }
-            if res.has_value != 0 && res.start >= 0 && res.end >= res.start {
-                return Some((res.start as usize)..(res.end as usize));
+            if res.has_value != 0 {
+                if res.start >= 0 && res.end >= res.start {
+                    return Some((res.start as usize)..(res.end as usize));
+                }
+                return None;
             }
         }
         self.marked_text
@@ -292,6 +306,7 @@ impl EntityInputHandler for LispView {
                 self.window_id,
                 GPUI_EVENT_TEXT_MARK,
                 "",
+                None,
                 None,
                 window,
                 cx,
@@ -315,6 +330,7 @@ impl EntityInputHandler for LispView {
                 GPUI_EVENT_TEXT_INPUT,
                 text,
                 range,
+                None,
                 window,
                 cx,
             );
@@ -325,7 +341,7 @@ impl EntityInputHandler for LispView {
         &mut self,
         range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -342,6 +358,7 @@ impl EntityInputHandler for LispView {
                 GPUI_EVENT_TEXT_MARK,
                 new_text,
                 range,
+                new_selected_range,
                 window,
                 cx,
             );

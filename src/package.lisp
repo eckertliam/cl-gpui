@@ -110,6 +110,7 @@
    #:%gpui-window-dispatch-key
    #:%gpui-window-dispatch-key-up
    #:%gpui-window-dispatch-text-input
+   #:%gpui-window-dispatch-text-mark
    #:%gpui-window-probe-ime-queries
    ;; Element constructors
    #:%gpui-node-div
@@ -331,6 +332,8 @@
    #:event-bounds-height
    #:event-range-start
    #:event-range-end
+   #:event-selected-range-start
+   #:event-selected-range-end
    #:event-appearance
    #:event-key
    #:event-key-char
@@ -424,4 +427,24 @@
    #:dispatch-scroll
    #:dispatch-key
    #:dispatch-key-up
-   #:dispatch-text-input))
+   #:dispatch-text-input
+   #:dispatch-text-mark
+
+   ;; Reusable Components
+   #:text-input
+   #:make-text-input
+   #:text-input-value
+   #:text-input-placeholder
+   #:text-input-cursor
+   #:text-input-selection
+   #:text-input-selected-text
+   #:text-input-marked-range
+   #:text-input-marked-text
+   #:text-input-focused-p
+   #:text-input-on-change
+   #:text-input-on-submit
+   #:text-input-insert
+   #:text-input-select-all
+   #:text-input-clear
+   #:on-change
+   #:on-submit))

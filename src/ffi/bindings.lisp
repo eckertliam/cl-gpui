@@ -65,6 +65,8 @@
   (bounds-h :float)
   (range-start :int64)
   (range-end :int64)
+  (selected-range-start :int64)
+  (selected-range-end :int64)
   (appearance :uint32)
   (key :pointer)
   (key-char :pointer)
@@ -344,6 +346,15 @@
   (window-id :uint64)
   (view-id :uint64)
   (text :string))
+
+(cffi:defcfun ("gpui_window_dispatch_text_mark" %gpui-window-dispatch-text-mark) :int32
+  (window-id :uint64)
+  (view-id :uint64)
+  (text :string)
+  (range-start :int64)
+  (range-end :int64)
+  (selected-start :int64)
+  (selected-end :int64))
 
 (cffi:defcfun ("gpui_window_probe_ime_queries" %gpui-window-probe-ime-queries) :pointer
   (window-id :uint64)

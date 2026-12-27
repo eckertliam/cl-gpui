@@ -1,7 +1,8 @@
 (defpackage #:cl-gpui/examples/todo
   (:use #:cl)
   (:local-nicknames (#:ui #:cl-gpui))
-  (:export #:todo-item #:todo-app #:*todo-app* #:add-todo #:toggle-todo #:main))
+  (:export #:todo-item #:todo-app #:todo-items #:todo-input #:*todo-app*
+           #:add-todo #:submit-todo-input #:toggle-todo #:remove-todo #:main))
 
 (in-package #:cl-gpui/examples/todo)
 
@@ -16,7 +17,17 @@
 (ui:defview todo-app ()
   ((items :initarg :items :initform nil :accessor todo-items)
    (filter :initarg :filter :initform :all :accessor todo-filter)
+   (input :initform nil :accessor todo-input :reactive nil)
    (next-id :initform 1 :accessor todo-next-id :reactive nil)))
+
+(defmethod initialize-instance :after ((app todo-app) &key)
+  (unless (todo-input app)
+    (setf (todo-input app)
+          (ui:make-text-input
+           :id "todo-title-input"
+           :placeholder "What needs to be done? (Press Enter to add)"
+           :on-submit (lambda (title)
+                        (submit-todo-input app title))))))
 
 (defun add-todo (app title)
   "Append a new todo item and notify APP. Safe to call from a SLIME/SLY REPL."
@@ -26,6 +37,15 @@
                               :done-p nil)))
     (setf (todo-items app) (append (todo-items app) (list item)))
     item))
+
+(defun submit-todo-input (app &optional title)
+  "Add a todo item from TITLE (or APP's text-input value) if non-blank, then clear the input."
+  (let* ((raw (or title (ui:text-input-value (todo-input app))))
+         (trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) raw)))
+    (when (plusp (length trimmed))
+      (ui:with-batched-updates
+        (prog1 (add-todo app trimmed)
+          (ui:text-input-clear (todo-input app)))))))
 
 (defun toggle-todo (app id)
   (let ((item (find id (todo-items app) :key #'todo-item-id)))
@@ -112,19 +132,20 @@
           "cl-gpui Todos")
         (ui:div (:text-size :xs :color :slate-400)
           (ui:text "~D remaining" remaining)))
+      (ui:hstack (:w :full :gap 8 :items :center)
+        (ui:mount (todo-input app) :flex-1 t)
+        (ui:button (:id "add-todo-btn"
+                    :px 14
+                    :py 8
+                    :text-size :sm
+                    :on-click (lambda (ev)
+                                (declare (ignore ev))
+                                (submit-todo-input app)))
+          "Add"))
       (ui:hstack (:gap 8)
         (filter-pill app :all "All")
         (filter-pill app :active "Active")
-        (filter-pill app :done "Done")
-        (ui:spacer)
-        (ui:button (:id "add-sample-btn"
-                    :px 12
-                    :py 4
-                    :text-size :xs
-                    :on-click (lambda (ev)
-                                (declare (ignore ev))
-                                (add-todo app (format nil "Task #~D" (todo-next-id app)))))
-          "+ Add Task"))
+        (filter-pill app :done "Done"))
       (ui:vstack (:flex-1 t :w :full :gap 8 :overflow-y :scroll)
         (if items
             (mapcar (lambda (item) (render-todo-row app item)) items)
@@ -143,4 +164,4 @@
      (ui:open-window *todo-app*
                      :title "cl-gpui — Todos"
                      :width 520
-                     :height 460))))
+                     :height 480))))

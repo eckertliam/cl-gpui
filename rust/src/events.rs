@@ -102,6 +102,8 @@ pub struct GpuiEvent {
     pub bounds_h: f32,
     pub range_start: i64,
     pub range_end: i64,
+    pub selected_range_start: i64,
+    pub selected_range_end: i64,
     pub appearance: u32,
     pub key: *const c_char,
     pub key_char: *const c_char,
@@ -130,6 +132,8 @@ impl Default for GpuiEvent {
             bounds_h: 0.0,
             range_start: -1,
             range_end: -1,
+            selected_range_start: -1,
+            selected_range_end: -1,
             appearance: 0,
             key: ptr::null(),
             key_char: ptr::null(),
@@ -625,6 +629,7 @@ pub fn dispatch_text_input(
     kind: u32,
     text: &str,
     range: Option<std::ops::Range<usize>>,
+    selected_range: Option<std::ops::Range<usize>>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -633,10 +638,16 @@ pub fn dispatch_text_input(
         Some(r) => (r.start as i64, r.end as i64),
         None => (-1, -1),
     };
+    let (selected_range_start, selected_range_end) = match selected_range {
+        Some(r) => (r.start as i64, r.end as i64),
+        None => (-1, -1),
+    };
     let ffi_ev = GpuiEvent {
         kind,
         range_start,
         range_end,
+        selected_range_start,
+        selected_range_end,
         text: text_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         ..Default::default()
     };

@@ -25,7 +25,8 @@
                (:file "dsl")
                (:file "view")
                (:file "window")
-               (:file "app"))
+               (:file "app")
+               (:file "text-input"))
   :in-order-to ((asdf:test-op (asdf:test-op "cl-gpui/tests"))))
 
 (asdf:defsystem "cl-gpui/examples"
