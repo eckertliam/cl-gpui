@@ -23,7 +23,7 @@ endif
 PREBUILT_LIB := $(CURDIR)/lib/$(LIB_NAME)
 ENSURE_LIB_CMD := BUILD_RUST="$(BUILD_RUST)" PROFILE="$(PROFILE)" CARGO="$(CARGO)" ./script/ensure-lib.sh
 
-.PHONY: all build-rust build-rust-release fetch-prebuilt ensure-lib test-rust test-lisp test-ecl test run-hello run-counter run-todo run-showcase run-desktop-demo clean clean-prebuilt
+.PHONY: all build-rust build-rust-release fetch-prebuilt ensure-lib test-rust test-lisp test-ecl test run-hello run-counter run-todo run-showcase run-desktop-demo run-signal-studio clean clean-prebuilt
 
 all: build-rust
 
@@ -102,6 +102,14 @@ run-desktop-demo:
 	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
 	  --eval '(asdf:load-system "cl-gpui/examples")' \
 	  --eval '(cl-gpui/examples/desktop-demo:main)'
+
+run-signal-studio:
+	@lib=$$($(ENSURE_LIB_CMD)) && \
+	CL_GPUI_LIB_PATH="$$lib" $(SBCL) --non-interactive \
+	  --eval '(require :asdf)' \
+	  --eval '(asdf:load-asd (truename "cl-gpui.asd"))' \
+	  --eval '(asdf:load-system "cl-gpui/examples")' \
+	  --eval '(cl-gpui/examples/particle-demo:main)'
 
 clean:
 	cd rust && $(CARGO) clean

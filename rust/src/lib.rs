@@ -5,6 +5,8 @@
 
 pub mod canvas;
 pub mod events;
+#[cfg(target_os = "macos")]
+mod mac_headless;
 pub mod node;
 pub mod style;
 pub mod text;
@@ -73,6 +75,10 @@ thread_local! {
     /// Allows synchronous queries (`measure_text`, `clipboard_read`, `window_bounds`, etc.)
     /// called from inside a Lisp render/event callback to execute directly without deadlock.
     static ACTIVE_CTX: Cell<Option<(*mut Window, *mut App)>> = const { Cell::new(None) };
+    /// UI-thread `AsyncApp` handle active for the lifetime of `gpui_app_run`.
+    /// Allows synchronous queries from UI-thread timers, `dispatch`, menus, and dialogs
+    /// to execute directly instead of deadlocking on the command channel.
+    static ACTIVE_ASYNC_APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -1401,8 +1407,9 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
             false
         }
         AppCommand::Quit => {
-            RUNTIME_REGISTRY.with(|reg| {
+            let window_handles: Vec<AnyWindowHandle> = RUNTIME_REGISTRY.with(|reg| {
                 let mut reg = reg.borrow_mut();
+                let handles = reg.windows.values().copied().collect();
                 reg.views.clear();
                 reg.windows.clear();
                 reg.window_root_views.clear();
@@ -1413,7 +1420,13 @@ fn handle_command(cmd: AppCommand, cx: &mut AsyncApp, headless: bool) -> bool {
                 reg.pending_ime_bounds.clear();
                 reg.pending_focus_cbs.clear();
                 reg.pending_window_observers.clear();
+                handles
             });
+            for handle in window_handles {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
             cx.update(|app| app.quit());
             true
         }
@@ -1561,12 +1574,23 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
         }
 
         let app = if headless {
-            gpui_platform::headless()
+            #[cfg(target_os = "macos")]
+            {
+                crate::mac_headless::headless_application()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                gpui_platform::headless()
+            }
         } else {
             gpui_platform::application()
         };
 
         app.run(move |cx| {
+            ACTIVE_ASYNC_APP.with(|cell| {
+                *cell.borrow_mut() = Some(cx.to_async());
+            });
+
             cx.on_action(|action: &LispMenuAction, _cx| {
                 if let Some(cb) = callbacks().dispatch {
                     cb(action.action_id);
@@ -1594,6 +1618,9 @@ pub extern "C" fn gpui_app_run(headless: bool, on_ready: Option<GpuiReadyCallbac
         if let Ok(mut guard) = COMMAND_TX.lock() {
             *guard = None;
         }
+        ACTIVE_ASYNC_APP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         RUNTIME_REGISTRY.with(|reg| {
             let mut reg = reg.borrow_mut();
             reg.views.clear();
@@ -2049,8 +2076,29 @@ pub extern "C" fn gpui_timer_cancel(timer_id: u64) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Synchronous Queries (UI-thread direct via ACTIVE_CTX, or off-thread oneshot)
+// Synchronous Queries (UI-thread direct via ACTIVE_CTX / ACTIVE_ASYNC_APP, or off-thread oneshot)
 // ---------------------------------------------------------------------------
+
+/// Execute `f` directly against a window when called on the UI thread.
+/// Returns `Some(Ok(val))` on success, `Some(Err(()))` if on the UI thread with no
+/// matching window (preventing a self-deadlock on the command channel), or `None`
+/// if called from a background thread.
+fn query_ui_window<R>(window_id: u64, f: impl FnOnce(&Window, &App) -> R) -> Option<Result<R, ()>> {
+    if let Some((win_ptr, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
+        let win = unsafe { &*win_ptr };
+        let app = unsafe { &*app_ptr };
+        return Some(Ok(f(win, app)));
+    }
+    let mut async_app = ACTIVE_ASYNC_APP.with(|cell| cell.borrow().clone())?;
+    let Some(handle) = lookup_window_handle(window_id) else {
+        return Some(Err(()));
+    };
+    Some(
+        handle
+            .update(&mut async_app, |_, window, cx| f(window, cx))
+            .map_err(|_| ()),
+    )
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_window_bounds(
@@ -2061,21 +2109,23 @@ pub unsafe extern "C" fn gpui_window_bounds(
     out_h: *mut f32,
 ) -> i32 {
     ffi_guard(-1, || {
-        let bounds = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
+        let bounds = match query_ui_window(window_id, |win, _| {
             let b = win.bounds();
-            Some((
+            (
                 f32::from(b.origin.x),
                 f32::from(b.origin.y),
                 f32::from(b.size.width),
                 f32::from(b.size.height),
-            ))
-        } else {
-            let (reply, rx) = mpsc::channel();
-            if send_command(AppCommand::QueryWindowBounds { window_id, reply }) != 0 {
-                return -1;
+            )
+        }) {
+            Some(res) => res.ok(),
+            None => {
+                let (reply, rx) = mpsc::channel();
+                if send_command(AppCommand::QueryWindowBounds { window_id, reply }) != 0 {
+                    return -1;
+                }
+                rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
             }
-            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
         };
 
         let Some((x, y, w, h)) = bounds else {
@@ -2102,9 +2152,9 @@ pub unsafe extern "C" fn gpui_window_bounds(
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_window_appearance(window_id: u64) -> i32 {
     ffi_guard(-1, || {
-        if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
-            return appearance_to_u32(win.appearance()) as i32;
+        if let Some(res) = query_ui_window(window_id, |win, _| appearance_to_u32(win.appearance()))
+        {
+            return res.map(|v| v as i32).unwrap_or(-1);
         }
         let (reply, rx) = mpsc::channel();
         if send_command(AppCommand::QueryWindowAppearance { window_id, reply }) != 0 {
@@ -2121,9 +2171,8 @@ pub extern "C" fn gpui_window_appearance(window_id: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_window_scale_factor(window_id: u64) -> f32 {
     ffi_guard(1.0, || {
-        if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
-            return win.scale_factor();
+        if let Some(res) = query_ui_window(window_id, |win, _| win.scale_factor()) {
+            return res.unwrap_or(1.0);
         }
         let (reply, rx) = mpsc::channel();
         if send_command(AppCommand::QueryWindowScaleFactor { window_id, reply }) != 0 {
@@ -2139,15 +2188,13 @@ pub extern "C" fn gpui_window_scale_factor(window_id: u64) -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_view_is_focused(window_id: u64, view_id: u64) -> i32 {
     ffi_guard(0, || {
-        if let Some((win_ptr, app_ptr)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
-            let app = unsafe { &*app_ptr };
+        if let Some(res) = query_ui_window(window_id, |win, app| {
             let weak = RUNTIME_REGISTRY.with(|reg| reg.borrow().views.get(&view_id).cloned());
-            let focused = weak
-                .and_then(|w| w.upgrade())
+            weak.and_then(|w| w.upgrade())
                 .map(|e| e.read(app).focus_handle.is_focused(win))
-                .unwrap_or(false);
-            return i32::from(focused);
+                .unwrap_or(false)
+        }) {
+            return i32::from(res.unwrap_or(false));
         }
         let (reply, rx) = mpsc::channel();
         if send_command(AppCommand::QueryViewFocused {
@@ -2177,29 +2224,31 @@ pub unsafe extern "C" fn gpui_measure_text(
     ffi_guard(-1, || {
         let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
         let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
-        let metrics = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
+        let metrics = match query_ui_window(window_id, |win, _| {
             let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
-            Some((
+            (
                 f32::from(shaped.width()),
                 f32::from(shaped.ascent),
                 f32::from(shaped.descent),
-            ))
-        } else {
-            let (reply, rx) = mpsc::channel();
-            if send_command(AppCommand::QueryMeasureText {
-                window_id,
-                text,
-                font_family,
-                font_size,
-                weight,
-                style,
-                reply,
-            }) != 0
-            {
-                return -1;
+            )
+        }) {
+            Some(res) => res.ok(),
+            None => {
+                let (reply, rx) = mpsc::channel();
+                if send_command(AppCommand::QueryMeasureText {
+                    window_id,
+                    text,
+                    font_family,
+                    font_size,
+                    weight,
+                    style,
+                    reply,
+                }) != 0
+                {
+                    return -1;
+                }
+                rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
             }
-            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
         };
 
         let Some((w, asc, desc)) = metrics else {
@@ -2234,26 +2283,28 @@ pub unsafe extern "C" fn gpui_text_x_for_index(
     ffi_guard(-1, || {
         let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
         let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
-        let x = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
+        let x = match query_ui_window(window_id, |win, _| {
             let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
-            Some(f32::from(shaped.x_for_index(byte_index.min(text.len()))))
-        } else {
-            let (reply, rx) = mpsc::channel();
-            if send_command(AppCommand::QueryTextXForIndex {
-                window_id,
-                text,
-                font_family,
-                font_size,
-                weight,
-                style,
-                byte_index,
-                reply,
-            }) != 0
-            {
-                return -1;
+            f32::from(shaped.x_for_index(byte_index.min(text.len())))
+        }) {
+            Some(res) => res.ok(),
+            None => {
+                let (reply, rx) = mpsc::channel();
+                if send_command(AppCommand::QueryTextXForIndex {
+                    window_id,
+                    text,
+                    font_family,
+                    font_size,
+                    weight,
+                    style,
+                    byte_index,
+                    reply,
+                }) != 0
+                {
+                    return -1;
+                }
+                rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
             }
-            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
         };
 
         let Some(x) = x else {
@@ -2282,26 +2333,28 @@ pub unsafe extern "C" fn gpui_text_index_for_x(
     ffi_guard(-1, || {
         let text = unsafe { cstr_to_string(text) }.unwrap_or_default();
         let font_family = unsafe { cstr_to_string(font_family) }.unwrap_or_default();
-        let idx = if let Some((win_ptr, _)) = ACTIVE_CTX.with(|c| c.get()) {
-            let win = unsafe { &*win_ptr };
+        let idx = match query_ui_window(window_id, |win, _| {
             let shaped = shape_plain_line(win, &text, &font_family, font_size, weight, style);
-            Some(shaped.closest_index_for_x(px(x)))
-        } else {
-            let (reply, rx) = mpsc::channel();
-            if send_command(AppCommand::QueryTextIndexForX {
-                window_id,
-                text,
-                font_family,
-                font_size,
-                weight,
-                style,
-                x,
-                reply,
-            }) != 0
-            {
-                return -1;
+            shaped.closest_index_for_x(px(x))
+        }) {
+            Some(res) => res.ok(),
+            None => {
+                let (reply, rx) = mpsc::channel();
+                if send_command(AppCommand::QueryTextIndexForX {
+                    window_id,
+                    text,
+                    font_family,
+                    font_size,
+                    weight,
+                    style,
+                    x,
+                    reply,
+                }) != 0
+                {
+                    return -1;
+                }
+                rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
             }
-            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
         };
 
         let Some(idx) = idx else {
